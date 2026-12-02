@@ -42,7 +42,6 @@ dev = [
     "matplotlib>=3.10.8",
     "pillow>=13.0.0",
     "pyarrow>=19.0.1",
-    "pyright>=1.1.403",
     "pyspark>=4.0.0",
     "pytest>=9.0.0",
     "pytest-asyncio>=1.0.0",
@@ -51,6 +50,7 @@ dev = [
     "ruff>=0.11.5",
     "tabulate>=0.9.0",
     "tornado>=6.6",
+    "ty>=1.0.0",
 ]
 docs = [
     "mkdocs>=1.6.1",
@@ -64,6 +64,9 @@ docs = [
 
 [project.optional-dependencies]
 spark = ["pyspark>=4.0.0"]
+
+[tool.ty.src]
+include = ["src/openaivec"]
 
 [tool.ruff]
 line-length = 120

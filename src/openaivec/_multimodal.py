@@ -23,7 +23,7 @@ from typing import Any, BinaryIO, TypeVar, cast
 from urllib.parse import urlparse
 
 from openai import AsyncOpenAI, OpenAI
-from openai.types.responses.response_input_param import ResponseInputParam
+from openai.types.responses import EasyInputMessageParam, ResponseInputContentParam, ResponseInputParam
 
 __all__: list[str] = []
 
@@ -511,7 +511,7 @@ def _reject_audio(path_or_url: str) -> None:
         )
 
 
-def _wrap_content_as_message(*content_parts: dict[str, Any]) -> ResponseInputParam:
+def _wrap_content_as_message(*content_parts: ResponseInputContentParam) -> ResponseInputParam:
     """Wrap content parts in a user message for the Responses API.
 
     Args:
@@ -520,7 +520,8 @@ def _wrap_content_as_message(*content_parts: dict[str, Any]) -> ResponseInputPar
     Returns:
         ResponseInputParam: A single-element list containing the user message.
     """
-    return [{"role": "user", "content": list(content_parts)}]  # type: ignore[list-item]
+    message: EasyInputMessageParam = {"role": "user", "content": list(content_parts)}
+    return [message]
 
 
 # ---------------------------------------------------------------------------

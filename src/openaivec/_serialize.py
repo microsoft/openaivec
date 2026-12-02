@@ -4,9 +4,12 @@ This module provides utilities for converting Pydantic BaseModel classes
 to and from JSON schema representations with simplified, maintainable code.
 """
 
-from typing import Any, Literal
+from operator import getitem
+from types import GenericAlias
+from typing import Any, Literal, Union, cast, get_args, get_origin
 
 from pydantic import BaseModel, Field, create_model
+from pydantic.fields import FieldInfo
 
 __all__ = []
 
@@ -61,7 +64,7 @@ def dereference_json_schema(json_schema: dict[str, Any]) -> dict[str, Any]:
 # ============================================================================
 
 
-def _resolve_union_type(union_options: list[dict[str, Any]]) -> type:
+def _resolve_union_type(union_options: list[dict[str, Any]]) -> Any:
     """Resolve anyOf/oneOf to Union type."""
     union_types = []
     for option in union_options:
@@ -75,14 +78,12 @@ def _resolve_union_type(union_options: list[dict[str, Any]]) -> type:
     elif len(union_types) == 2 and type(None) in union_types:
         # Optional type: T | None
         non_none_type = next(t for t in union_types if t is not type(None))
-        return non_none_type | None  # type: ignore[return-value]
+        return non_none_type | None
     else:
-        from typing import Union
-
-        return Union[tuple(union_types)]  # type: ignore[return-value]
+        return getitem(Union, tuple(union_types))
 
 
-def _resolve_basic_type(type_name: str, field_def: dict[str, Any]) -> type:
+def _resolve_basic_type(type_name: str, field_def: dict[str, Any]) -> type | GenericAlias:
     """Resolve basic JSON schema types to Python types."""
     type_mapping = {
         "string": str,
@@ -93,7 +94,7 @@ def _resolve_basic_type(type_name: str, field_def: dict[str, Any]) -> type:
     }
 
     if type_name in type_mapping:
-        return type_mapping[type_name]  # type: ignore[return-value]
+        return type_mapping[type_name]
     elif type_name == "object":
         # Check if it's a nested model or generic dict
         if "properties" in field_def:
@@ -103,14 +104,14 @@ def _resolve_basic_type(type_name: str, field_def: dict[str, Any]) -> type:
     elif type_name == "array":
         if "items" in field_def:
             inner_type = parse_field(field_def["items"])
-            return list[inner_type]
+            return GenericAlias(list, inner_type)
         else:
             return list[Any]
     else:
         raise ValueError(f"Unsupported type: {type_name}")
 
 
-def parse_field(field_def: dict[str, Any]) -> type:
+def parse_field(field_def: dict[str, Any]) -> Any:
     """Parse a JSON schema field definition to a Python type.
 
     Simplified version with clear separation of concerns.
@@ -123,7 +124,7 @@ def parse_field(field_def: dict[str, Any]) -> type:
 
     # Handle basic types
     if "type" not in field_def:
-        return Any  # type: ignore[return-value]
+        return Any
 
     return _resolve_basic_type(field_def["type"], field_def)
 
@@ -133,7 +134,7 @@ def parse_field(field_def: dict[str, Any]) -> type:
 # ============================================================================
 
 
-def _create_field_info(description: str | None, default_value: Any, is_required: bool) -> Field:  # type: ignore[type-arg]
+def _create_field_info(description: str | None, default_value: Any, is_required: bool) -> FieldInfo:
     """Create Field info with consistent logic."""
     if is_required and default_value is None:
         # Required field without default
@@ -143,19 +144,17 @@ def _create_field_info(description: str | None, default_value: Any, is_required:
         return Field(default=default_value, description=description) if description else Field(default=default_value)
 
 
-def _make_optional_if_needed(field_type: type, is_required: bool, has_default: bool) -> type:
+def _make_optional_if_needed(field_type: Any, is_required: bool, has_default: bool) -> Any:
     """Make field type optional if needed."""
     if is_required or has_default:
         return field_type
 
     # Check if already nullable
-    from typing import Union
-
-    if hasattr(field_type, "__origin__") and field_type.__origin__ is Union and type(None) in field_type.__args__:
+    if get_origin(field_type) is Union and type(None) in get_args(field_type):
         return field_type
 
     # Make optional
-    return field_type | None  # type: ignore[return-value]
+    return field_type | None
 
 
 # ============================================================================
@@ -163,15 +162,13 @@ def _make_optional_if_needed(field_type: type, is_required: bool, has_default: b
 # ============================================================================
 
 
-def _process_enum_field(field_name: str, field_def: dict[str, Any], is_required: bool) -> tuple[type, Field]:  # type: ignore[type-arg]
+def _process_enum_field(field_name: str, field_def: dict[str, Any], is_required: bool) -> tuple[Any, FieldInfo]:
     """Process enum field with Literal type."""
     enum_values = field_def["enum"]
 
-    # Create Literal type
-    if len(enum_values) == 1:
-        literal_type = Literal[enum_values[0]]
-    else:
-        literal_type = Literal[tuple(enum_values)]
+    # The annotation is constructed from runtime values for Pydantic.
+    literal_values = enum_values[0] if len(enum_values) == 1 else tuple(enum_values)
+    literal_type = cast(Any, getitem(Literal, literal_values))
 
     # Handle optionality
     description = field_def.get("description")
@@ -179,14 +176,14 @@ def _process_enum_field(field_name: str, field_def: dict[str, Any], is_required:
     has_default = default_value is not None
 
     if not is_required and not has_default:
-        literal_type = literal_type | None  # type: ignore[assignment]
+        literal_type = literal_type | None
         default_value = None
 
     field_info = _create_field_info(description, default_value, is_required)
-    return literal_type, field_info  # type: ignore[return-value]
+    return literal_type, field_info
 
 
-def _process_regular_field(field_name: str, field_def: dict[str, Any], is_required: bool) -> tuple[type, Field]:  # type: ignore[type-arg]
+def _process_regular_field(field_name: str, field_def: dict[str, Any], is_required: bool) -> tuple[Any, FieldInfo]:
     """Process regular (non-enum) field."""
     field_type = parse_field(field_def)
     description = field_def.get("description")
@@ -220,7 +217,7 @@ def deserialize_base_model(json_schema: dict[str, Any]) -> type[BaseModel]:
     required_fields = set(dereferenced_schema.get("required", []))
 
     # Process each field
-    fields = {}
+    fields: dict[str, Any] = {}
     for field_name, field_def in properties.items():
         is_required = field_name in required_fields
 

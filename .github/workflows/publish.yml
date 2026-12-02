@@ -71,7 +71,7 @@ jobs:
       - name: Lint and type check
         run: |
           uv run ruff check .
-          uv run pyright src/openaivec
+          uv run --locked ty check --output-format github
 
       - name: Run full suite
         run: |

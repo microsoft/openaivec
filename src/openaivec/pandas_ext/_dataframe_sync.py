@@ -25,7 +25,7 @@ class OpenAIVecDataFrameAccessor:
         self,
         instructions: str,
         cache: BatchCache[str, ResponseFormat | None],
-        response_format: type[ResponseFormat] = str,
+        response_format: type[ResponseFormat] = str,  # ty: ignore[invalid-parameter-default]
         *,
         max_validation_retries: int = 3,
         retry_policy: RetryPolicy | None = None,
@@ -84,7 +84,7 @@ class OpenAIVecDataFrameAccessor:
     def responses(
         self,
         instructions: str,
-        response_format: type[ResponseFormat] = str,
+        response_format: type = str,
         batch_size: int | None = None,
         show_progress: bool = True,
         *,

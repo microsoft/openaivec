@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from enum import Enum
+from types import GenericAlias
 from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, create_model
@@ -119,7 +120,7 @@ def _string_enum(enum_spec: EnumSpec) -> type[Enum]:
             name = f"{candidate}_{suffix}"
             suffix += 1
         members[name] = value
-    return cast(type[Enum], Enum(enum_spec.name, members, type=str))
+    return Enum(enum_spec.name, members, type=str)
 
 
 def _field_constraints(field: FieldSpec) -> dict[str, Any]:
@@ -130,7 +131,7 @@ def _field_constraints(field: FieldSpec) -> dict[str, Any]:
         raise ValueError(f"Field '{field.name}': minimum must not exceed maximum.")
     if field.type == "integer":
         for bound in (field.minimum, field.maximum):
-            if bound is not None and (not float("-inf") < bound < float("inf") or not bound.is_integer()):
+            if bound is not None and (not float("-inf") < bound < float("inf") or not float(bound).is_integer()):
                 raise ValueError(f"Field '{field.name}': integer bounds must be finite whole numbers.")
     if numeric:
         for bound in (field.minimum, field.maximum):
@@ -209,7 +210,7 @@ def _build_model(model_spec: ObjectSpec) -> type[BaseModel]:
                 and upper_camel_pattern.match(enum_spec.name)
             ):
                 enum_type = _string_enum(enum_spec)
-                output_fields[name] = (list[enum_type], Field(description=description))
+                output_fields[name] = (GenericAlias(list, enum_type), Field(description=description))
 
             case FieldSpec(
                 name=name, type="object", description=description, enum_spec=None, object_spec=nested_object_spec
@@ -221,7 +222,7 @@ def _build_model(model_spec: ObjectSpec) -> type[BaseModel]:
                 name=name, type="object_array", description=description, enum_spec=None, object_spec=nested_object_spec
             ) if nested_object_spec and upper_camel_pattern.match(nested_object_spec.name):
                 nested_model = _build_model(nested_object_spec)
-                output_fields[name] = (list[nested_model], Field(description=description))
+                output_fields[name] = (GenericAlias(list, nested_model), Field(description=description))
 
             # ---- Error cases (explicit reasons) ----
             # Enum type without enum_spec (None or empty)

@@ -356,4 +356,4 @@ class AsyncBatchEmbeddings:
         Returns:
             list[NDArray[np.float32]]: Embedding vectors aligned to ``inputs``.
         """
-        return await self.cache.map(inputs, self._embed_chunk)  # type: ignore[arg-type]
+        return await self.cache.map(inputs, self._embed_chunk)

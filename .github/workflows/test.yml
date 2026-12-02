@@ -50,8 +50,8 @@ jobs:
       - name: Lint with ruff
         run: uv run ruff check .
 
-      - name: Type check with pyright
-        run: uv run pyright src/openaivec
+      - name: Type check with ty
+        run: uv run --locked ty check --output-format github
 
       - name: Run deterministic tests
         run: uv run pytest -m "not slow and not requires_api"
