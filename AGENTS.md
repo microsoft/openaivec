@@ -23,7 +23,7 @@
 ## Development Workflow
 - `uv sync --all-extras --dev` prepares extras and tooling; iterate with `uv run pytest -m "not slow and not requires_api"` before a full `uv run pytest`.
 - Run focused suites for touched subsystems when possible (for example `uv run pytest tests/_cache tests/_schema`).
-- `uv run ruff check . --fix` enforces style, `uv run pyright` guards API changes, and `uv build` validates the distribution.
+- `uv run ruff check . --fix` enforces style, `uv run ty check` type-checks the package source, and `uv build` validates the distribution.
 - Use `uv pip install -e .` only when external tooling requires an editable install.
 
 ## Coding Standards

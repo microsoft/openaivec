@@ -40,8 +40,8 @@ the proxy connection.
 ## Publishing a package release
 
 Once the intended changes are merged into `main`, create and push a `vX.Y.Z`
-tag pointing to that commit. The PyPI workflow checks the tagged commit on
-Python 3.11-3.12 with Ruff, Pyright, the full test suite, and a distribution
+tag pointing to that commit. The PyPI workflow runs Ruff, `uv run ty check`,
+and the full test suite on Python 3.11 and 3.12. It validates the distribution
 build before publishing. The `integration` environment must provide
 `OPENAI_API_KEY` for the full suite; the `pypi` environment supplies the
 trusted-publishing configuration. After validation, the workflow checks that

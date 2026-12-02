@@ -12,7 +12,7 @@ All tooling runs via **uv**. Python ≥ 3.11.
 uv sync --all-extras --dev          # install deps + dev tools
 uv run ruff check . --fix           # lint (auto-fix)
 uv run ruff format .                # format
-uv run pyright src/openaivec        # type check
+uv run ty check                    # type-check the package source
 uv run pytest -q                    # full test suite
 uv run pytest tests/test_responses.py::test_reasoning_temperature_guard -q  # single test
 uv run pytest -m "not slow and not requires_api"  # fast iteration without API keys

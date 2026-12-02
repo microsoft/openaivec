@@ -146,8 +146,18 @@ from openai import AsyncOpenAI, OpenAI
 from pydantic import BaseModel
 from pyspark import SparkContext
 from pyspark.sql import SparkSession
+from pyspark.sql.classic.dataframe import DataFrame as ClassicDataFrame
 from pyspark.sql.pandas.functions import pandas_udf
-from pyspark.sql.types import ArrayType, BooleanType, FloatType, IntegerType, StringType, StructField, StructType
+from pyspark.sql.types import (
+    ArrayType,
+    BooleanType,
+    DataType,
+    FloatType,
+    IntegerType,
+    StringType,
+    StructField,
+    StructType,
+)
 from pyspark.sql.udf import UserDefinedFunction
 from typing_extensions import Literal
 
@@ -155,7 +165,7 @@ from openaivec._cache import AsyncBatchCache
 from openaivec._cache.proxy import DEFAULT_MANAGED_CACHE_SIZE
 from openaivec._embeddings import AsyncBatchEmbeddings, EmbeddingLimits
 from openaivec._fabric import provide_async_fabric_client
-from openaivec._model import EmbeddingsModelName, PreparedTask, ResponseFormat, ResponsesModelName
+from openaivec._model import EmbeddingsModelName, PreparedTask, ResponsesModelName
 from openaivec._provider import CONTAINER, get_async_client, provide_async_openai_client, provide_openai_client
 from openaivec._provider import setup_fabric as _setup_fabric
 from openaivec._responses import AsyncBatchResponses
@@ -182,6 +192,7 @@ __all__ = [
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 PartitionResult = TypeVar("PartitionResult")
+_SparkResponseFormat = TypeVar("_SparkResponseFormat", bound=str | BaseModel)
 
 
 @dataclass(frozen=True)
@@ -480,7 +491,7 @@ def setup_entra_id(
                 "Use kv_url/kv_secret_name to retrieve the secret from Key Vault on a Fabric driver."
             )
         try:
-            import notebookutils as nbu  # type: ignore[import-not-found]
+            import notebookutils as nbu  # ty: ignore[import-not-found]  # Provided by Fabric.
         except ImportError:
             raise ValueError(
                 "notebookutils is not available. Key Vault retrieval via kv_url/kv_secret_name "
@@ -599,9 +610,15 @@ def _safe_dump(x: BaseModel | None) -> dict:
         return {}
 
 
+def _pandas_udf(return_type: DataType) -> Callable[[Callable[..., object]], UserDefinedFunction]:
+    # Spark infers the UDF kind from the decorated function's annotations.
+    # Its type stubs require an explicit functionType on decorator calls.
+    return pandas_udf(returnType=return_type)  # ty: ignore[no-matching-overload]
+
+
 def responses_udf(
     instructions: str,
-    response_format: type[ResponseFormat] = str,
+    response_format: type[str] | type[BaseModel] = str,
     model_name: str | None = None,
     batch_size: int | None = None,
     max_concurrency: int = 8,
@@ -635,7 +652,7 @@ def responses_udf(
 
     Args:
         instructions (str): The system prompt or instructions for the model.
-        response_format (type[ResponseFormat]): The desired output format. Either `str` for plain text
+        response_format (type[str] | type[BaseModel]): The desired output format. Either `str` for plain text
             or a Pydantic `BaseModel` for structured JSON output. Defaults to `str`.
         model_name (str | None): For Azure OpenAI, use your deployment name (e.g., "my-gpt4-deployment").
             For OpenAI, use the model name (e.g., "gpt-6-luna"). Defaults to configured model in DI container
@@ -697,11 +714,11 @@ def responses_udf(
         spark_schema = _pydantic_to_spark_schema(response_format)
         json_schema_string = serialize_base_model(response_format)
 
-        @pandas_udf(returnType=spark_schema)  # type: ignore[call-overload]
+        @_pandas_udf(spark_schema)
         def structure_udf(col: Iterator[pd.Series]) -> Iterator[pd.DataFrame]:
             partition_client = _PartitionClient.of(fabric_config)
             response_model = deserialize_base_model(json_schema_string)
-            cache = AsyncBatchCache[str, response_model | None](
+            cache = AsyncBatchCache[str, BaseModel | None](
                 batch_size=batch_size,
                 max_concurrency=max_concurrency,
                 max_cache_size=DEFAULT_MANAGED_CACHE_SIZE,
@@ -730,11 +747,11 @@ def responses_udf(
 
             yield from run_partition_async(col, run_part, cleanup)
 
-        return structure_udf  # type: ignore[return-value]
+        return structure_udf
 
     elif issubclass(response_format, str):
 
-        @pandas_udf(returnType=StringType())  # type: ignore[call-overload]
+        @_pandas_udf(StringType())
         def string_udf(col: Iterator[pd.Series]) -> Iterator[pd.Series]:
             partition_client = _PartitionClient.of(fabric_config)
             cache = AsyncBatchCache[str, str | None](
@@ -766,14 +783,14 @@ def responses_udf(
 
             yield from run_partition_async(col, run_part, cleanup)
 
-        return string_udf  # type: ignore[return-value]
+        return string_udf
 
     else:
         raise ValueError(f"Unsupported response_format: {response_format}")
 
 
 def task_udf(
-    task: PreparedTask[ResponseFormat],
+    task: PreparedTask[_SparkResponseFormat],
     model_name: str | None = None,
     batch_size: int | None = None,
     max_concurrency: int = 8,
@@ -891,9 +908,8 @@ def infer_schema(
     """
 
     spark = CONTAINER.resolve(SparkSession)
-    examples: list[str] = (
-        spark.table(example_table_name).rdd.map(lambda row: row[example_field_name]).takeSample(False, max_examples)
-    )
+    example_table = cast(ClassicDataFrame, spark.table(example_table_name))
+    examples: list[str] = example_table.rdd.map(lambda row: row[example_field_name]).takeSample(False, max_examples)
 
     input = SchemaInferenceInput(
         instructions=instructions,
@@ -905,7 +921,7 @@ def infer_schema(
 
 def parse_udf(
     instructions: str,
-    response_format: type[ResponseFormat] | None = None,
+    response_format: type[str] | type[BaseModel] | None = None,
     example_table_name: str | None = None,
     example_field_name: str | None = None,
     max_examples: int = 100,
@@ -929,7 +945,7 @@ def parse_udf(
 
     Args:
         instructions (str): The system prompt or instructions for the model.
-        response_format (type[ResponseFormat] | None): The desired output format.
+        response_format (type[str] | type[BaseModel] | None): The desired output format.
             Either `str` for plain text or a Pydantic `BaseModel` for structured JSON output.
             If not provided, the schema will be inferred from example data.
         example_table_name (str | None): Name of the Spark table containing example data.
@@ -1005,7 +1021,7 @@ def parse_udf(
             **api_kwargs,
         )
         resolved_instructions = schema.inference_prompt
-        resolved_response_format = cast(type[ResponseFormat], schema.model)
+        resolved_response_format = schema.model
     else:
         resolved_instructions = instructions
         resolved_response_format = response_format
@@ -1090,7 +1106,7 @@ def embeddings_udf(
     _model_name = model_name or CONTAINER.resolve(EmbeddingsModelName).value
     fabric_config = CONTAINER.resolve(_FabricSparkConfig) if CONTAINER.is_registered(_FabricSparkConfig) else None
 
-    @pandas_udf(returnType=ArrayType(FloatType()))  # type: ignore[call-overload,misc]
+    @_pandas_udf(ArrayType(FloatType()))
     def _embeddings_udf(col: Iterator[pd.Series]) -> Iterator[pd.Series]:
         partition_client = _PartitionClient.of(fabric_config)
         cache = AsyncBatchCache[str, np.ndarray](
@@ -1126,7 +1142,7 @@ def embeddings_udf(
 
         yield from run_partition_async(col, run_part, cleanup)
 
-    return _embeddings_udf  # type: ignore[return-value]
+    return _embeddings_udf
 
 
 def split_to_chunks_udf(max_tokens: int, sep: list[str]) -> UserDefinedFunction:
@@ -1141,7 +1157,7 @@ def split_to_chunks_udf(max_tokens: int, sep: list[str]) -> UserDefinedFunction:
             values are lists of chunks respecting the ``max_tokens`` limit.
     """
 
-    @pandas_udf(ArrayType(StringType()))  # type: ignore[call-overload,misc]
+    @_pandas_udf(ArrayType(StringType()))
     def fn(col: Iterator[pd.Series]) -> Iterator[pd.Series]:
         encoding = tiktoken.get_encoding("o200k_base")
         chunker = TextChunker(encoding)
@@ -1149,7 +1165,7 @@ def split_to_chunks_udf(max_tokens: int, sep: list[str]) -> UserDefinedFunction:
         for part in col:
             yield part.map(lambda x: chunker.split(x, max_tokens=max_tokens, sep=sep) if isinstance(x, str) else [])
 
-    return fn  # type: ignore[return-value]
+    return fn
 
 
 def count_tokens_udf() -> UserDefinedFunction:
@@ -1162,7 +1178,7 @@ def count_tokens_udf() -> UserDefinedFunction:
         A pandas UDF producing an ``IntegerType`` column with token counts.
     """
 
-    @pandas_udf(IntegerType())  # type: ignore[call-overload]
+    @_pandas_udf(IntegerType())
     def fn(col: Iterator[pd.Series]) -> Iterator[pd.Series]:
         encoding = tiktoken.get_encoding("o200k_base")
 
@@ -1173,7 +1189,7 @@ def count_tokens_udf() -> UserDefinedFunction:
             token_counts = [len(t) if isinstance(t, list) else 0 for t in encoded]
             yield pd.Series(token_counts, index=part.index, name=part.name)
 
-    return fn  # type: ignore[return-value]
+    return fn
 
 
 def similarity_udf() -> UserDefinedFunction:
@@ -1184,7 +1200,7 @@ def similarity_udf() -> UserDefinedFunction:
             and returns their cosine similarity as a FloatType column.
     """
 
-    @pandas_udf(FloatType())  # type: ignore[call-overload]
+    @_pandas_udf(FloatType())
     def fn(a: pd.Series, b: pd.Series) -> pd.Series:
         # Import pandas_ext to ensure .ai accessor is available in Spark workers
         from openaivec import pandas_ext
@@ -1194,4 +1210,4 @@ def similarity_udf() -> UserDefinedFunction:
 
         return pd.DataFrame({"a": a, "b": b}).ai.similarity("a", "b")
 
-    return fn  # type: ignore[return-value]
+    return fn

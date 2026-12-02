@@ -28,7 +28,7 @@ class AsyncOpenAIVecSeriesAccessor:
         self,
         instructions: str,
         cache: AsyncBatchCache[str, ResponseFormat | None],
-        response_format: type[ResponseFormat] = str,
+        response_format: type[ResponseFormat] = str,  # ty: ignore[invalid-parameter-default]
         multimodal: bool = False,
         *,
         max_validation_retries: int = 3,
@@ -90,7 +90,7 @@ class AsyncOpenAIVecSeriesAccessor:
     async def responses(
         self,
         instructions: str,
-        response_format: type[ResponseFormat] = str,
+        response_format: type = str,
         batch_size: int | None = None,
         max_concurrency: int = 8,
         show_progress: bool = True,

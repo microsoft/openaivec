@@ -29,7 +29,7 @@ class OpenAIVecSeriesAccessor:
         self,
         instructions: str,
         cache: BatchCache[str, ResponseFormat | None],
-        response_format: type[ResponseFormat] = str,
+        response_format: type[ResponseFormat] = str,  # ty: ignore[invalid-parameter-default]
         multimodal: bool = False,
         *,
         max_validation_retries: int = 3,
@@ -84,7 +84,7 @@ class OpenAIVecSeriesAccessor:
     def responses(
         self,
         instructions: str,
-        response_format: type[ResponseFormat] = str,
+        response_format: type = str,
         batch_size: int | None = None,
         show_progress: bool = True,
         multimodal: bool = False,

@@ -105,7 +105,7 @@ src/openaivec/
 - Test both sync and async variants where applicable
 - Mock API responses for deterministic testing when needed
 - Run specific module tests: `uv run pytest tests/test_[module_name].py -v`
-- **Type Checking**: `uv run pyright src/openaivec` - enforced in CI with gradual improvement targets
+- Run `uv run ty check` to type-check the package source. CI runs the same check.
 
 ### Documentation Updates
 

@@ -89,7 +89,7 @@ def _plan_response_batches(
 
     class MessageT(BaseModel):
         id: int
-        body: response_format  # type: ignore
+        body: response_format  # ty: ignore[invalid-type-form]  # Pydantic reads this runtime type.
 
     class ResponseT(BaseModel):
         assistant_messages: list[MessageT]
@@ -384,7 +384,8 @@ class BatchResponses(Generic[ResponseFormat]):
     client: OpenAI
     model_name: str  # For Azure: deployment name, for OpenAI: model name
     system_message: str
-    response_format: type[ResponseFormat] = str  # type: ignore[assignment]
+    # Omitting the format selects text responses.
+    response_format: type[ResponseFormat] = str  # ty: ignore[invalid-assignment]
     cache: BatchCache[str, ResponseFormat | None] = field(
         default_factory=lambda: BatchCache(batch_size=None, max_cache_size=DEFAULT_MANAGED_CACHE_SIZE)
     )
@@ -402,7 +403,7 @@ class BatchResponses(Generic[ResponseFormat]):
         client: OpenAI,
         model_name: str,
         system_message: str,
-        response_format: type[ResponseFormat] = str,
+        response_format: type[ResponseFormat] = str,  # ty: ignore[invalid-parameter-default]
         batch_size: int | None = None,
         max_validation_retries: int = 3,
         multimodal: bool = False,
@@ -521,7 +522,7 @@ class BatchResponses(Generic[ResponseFormat]):
 
         class MessageT(BaseModel):
             id: int
-            body: response_format  # type: ignore
+            body: response_format  # ty: ignore[invalid-type-form]  # Pydantic reads this runtime type.
 
         class ResponseT(BaseModel):
             assistant_messages: list[MessageT]
@@ -763,7 +764,8 @@ class AsyncBatchResponses(Generic[ResponseFormat]):
     client: AsyncOpenAI
     model_name: str  # For Azure: deployment name, for OpenAI: model name
     system_message: str
-    response_format: type[ResponseFormat] = str  # type: ignore[assignment]
+    # Omitting the format selects text responses.
+    response_format: type[ResponseFormat] = str  # ty: ignore[invalid-assignment]
     cache: AsyncBatchCache[str, ResponseFormat | None] = field(
         default_factory=lambda: AsyncBatchCache(
             batch_size=None,
@@ -786,7 +788,7 @@ class AsyncBatchResponses(Generic[ResponseFormat]):
         client: AsyncOpenAI,
         model_name: str,
         system_message: str,
-        response_format: type[ResponseFormat] = str,
+        response_format: type[ResponseFormat] = str,  # ty: ignore[invalid-parameter-default]
         batch_size: int | None = None,
         max_concurrency: int = 8,
         max_validation_retries: int = 3,
@@ -916,7 +918,7 @@ class AsyncBatchResponses(Generic[ResponseFormat]):
 
         class MessageT(BaseModel):
             id: int
-            body: response_format  # type: ignore
+            body: response_format  # ty: ignore[invalid-type-form]  # Pydantic reads this runtime type.
 
         class ResponseT(BaseModel):
             assistant_messages: list[MessageT]
