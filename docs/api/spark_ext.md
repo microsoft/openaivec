@@ -33,6 +33,34 @@ a concurrency control, not a requests-per-second limiter. A cluster-wide quota
 requires coordination outside these UDFs. `batch_size` and embedding request
 limits determine request contents independently.
 
+## Input, return types, and registration
+
+AI UDF builders return a Spark function. Register it with `spark.udf.register`
+to use it from Spark SQL. Text UDF inputs must contain strings. When nullable
+text has a meaningful default, supply it before applying the UDF. Embeddings
+also require non-empty strings and return `ArrayType(FloatType())`.
+
+`parse_udf` accepts an explicit `str` or Pydantic model. Omitting the format
+requires both the example table and field names and runs schema inference once
+when building the UDF. The inference sample is drawn without replacement from
+the examples and must contain text values. An explicit format skips inference.
+
+Text responses use `StringType`, and an absent parsed text response becomes
+SQL `NULL`. Structured responses use a `StructType` whose fields appear in
+Pydantic model order. An absent structured response produces null values for
+those fields, including when an Arrow batch has no parsed result at all.
+`typing.Optional[T]` and `T | None` map to Spark's type for `T`. A union with
+multiple non-null alternatives raises `ValueError`. Common field mappings are
+`str` to `StringType`, `int` to `IntegerType`, `float` to `FloatType`, `bool`
+to `BooleanType`, `list[T]` to `ArrayType`, and nested models to `StructType`.
+
+`count_tokens_udf()` uses `o200k_base` and yields zero for non-string inputs,
+including SQL `NULL`. `split_to_chunks_udf()` uses the same encoding and yields
+an empty array for non-string inputs. A string is split at the literal separators,
+then the trimmed, non-empty pieces are joined into chunks. Each full chunk must
+fit the token limit, and an individual piece that exceeds the limit raises an
+error. Both UDFs run locally in Spark workers.
+
 ## Fabric Built-in Models
 
 Call `openaivec.spark_ext.setup_fabric(spark)` before creating AI UDFs in a Fabric
@@ -52,13 +80,13 @@ result = spark.sql("""
 result.show()
 ```
 
-Register each UDF once per Spark session before calling it from `spark.sql` or a
-notebook `%%sql` cell. Importing `openaivec` does not select an authentication route
-or register SQL functions automatically. These are Spark SQL functions, not
-T-SQL functions in the Lakehouse SQL analytics endpoint.
+Register each UDF in the Spark session where `spark.sql` or a notebook `%%sql`
+cell will call it. These registrations are available in Spark SQL. The Lakehouse
+SQL analytics endpoint has its own separate T-SQL session and syntax.
 
-Each partition owns its Fabric async client and closes it with its event loop.
-Clients supplied through the existing OpenAI/Azure configuration remain caller-owned.
+Each partition invocation creates its Fabric async client on demand and closes
+it before closing the invocation's event loop. OpenAI/Azure clients from the
+existing configuration remain caller-owned.
 See [Fabric authentication](../authentication.md#spark-udfs) for setup, model defaults,
 and preview limitations.
 

@@ -110,7 +110,8 @@ def parse_udf(
     DuckDB fixes UDF return types at registration. If ``response_format`` is
     omitted, the schema is inferred once from ``example_table_name`` and
     ``example_field_name`` before registering the UDF. The generated UDF then
-    returns a typed DuckDB ``STRUCT`` for each non-NULL input.
+    returns a DuckDB ``STRUCT`` for a Pydantic model and ``VARCHAR`` for
+    ``str``. SQL NULL inputs and absent parsed results produce SQL NULL.
 
     Args:
         conn (duckdb.DuckDBPyConnection): Connection on which to register the UDF.

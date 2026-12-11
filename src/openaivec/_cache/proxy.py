@@ -48,8 +48,8 @@ class BatchCacheBase(Generic[S, T]):
 
     Attributes:
         batch_size: Optional mini-batch size hint used by implementations to
-            split work into chunks. When unset or non-positive, implementations
-            should process the entire input in a single call.
+            split work into chunks. None selects adaptive batching. A nonpositive
+            value selects all remaining owned inputs for one chunk.
         max_cache_size: Optional retention target applied after active calls
             drain. When set, implementations evict oldest cached items once
             no callers are still reading results.
@@ -462,37 +462,23 @@ class BatchCache(BatchCacheBase[S, T], Generic[S, T]):
             )
 
     def __wait_for(self, keys: list[S], map_func: Callable[[list[S]], list[T]]) -> None:
-        """Wait for other threads to complete computations for the given keys.
+        """Resolve keys owned by other calls, batching available recovery work.
 
-        If a key is neither cached nor in-flight, this method now claims ownership
-        for that key immediately (registers an in-flight Event) and defers the
-        computation so that all such rescued keys can be processed together in a
-        single batched call to ``map_func`` after the scan completes. This avoids
-        high-cost single-item calls.
-
-        Args:
-            keys (list[S]): Items whose computations are owned by other threads.
+        Finish any reclaimed work before blocking again. Otherwise overlapping
+        callers recovering failed keys can end up waiting on each other's keys.
         """
-        rescued: list[S] = []  # keys we claim to batch-process
-        try:
-            for x in keys:
-                while True:
-                    waiter: threading.Event | None = None
-                    with self._lock:
-                        if x in self._cached_values_unlocked(self.cache, [x]):
-                            break
-                        waiter = self._inflight.get(x)
-                        if waiter is None:
-                            # Not cached and no one computing; claim ownership to batch later.
-                            self._inflight[x] = threading.Event()
-                            rescued.append(x)
-                            break
-                    # Someone else is computing; wait for completion.
-                    waiter.wait()
+        while keys:
+            rescued, keys = self.__acquire_ownership(keys)
             if rescued:
-                self.__process_owned(rescued, map_func)
-        finally:
-            self.__finalize_failure(rescued)
+                try:
+                    self.__process_owned(rescued, map_func)
+                finally:
+                    self.__finalize_failure(rescued)
+            elif keys:
+                with self._lock:
+                    waiter = self._inflight.get(keys[0])
+                if waiter is not None:
+                    waiter.wait()
 
     def __enter_map(self) -> None:
         """Track active map calls so cache pruning happens only after quiescence."""
@@ -823,34 +809,23 @@ class AsyncBatchCache(BatchCacheBase[S, T], Generic[S, T]):
             return left + right
 
     async def __wait_for(self, keys: list[S], map_func: Callable[[list[S]], Awaitable[list[T]]]) -> None:
-        """Wait for computations owned by other coroutines to complete.
+        """Resolve keys owned by other calls, batching available recovery work.
 
-        If a key is neither cached nor in-flight, this method now claims ownership
-        for that key immediately (registers an in-flight Event) and defers the
-        computation so that all such rescued keys can be processed together in a
-        single batched call to ``map_func`` after the scan completes. This avoids
-        high-cost single-item calls.
-
-        Args:
-            keys (list[S]): Items whose computations are owned by other coroutines.
+        Finish any reclaimed work before blocking again. Otherwise overlapping
+        callers recovering failed keys can end up waiting on each other's keys.
         """
-        rescued: dict[S, asyncio.Event] = {}
-        try:
-            for key in keys:
-                while True:
-                    async with self._lock:
-                        if key in self._cached_values_unlocked(self.cache, [key]):
-                            break
-                        waiter = self._inflight.get(key)
-                        if waiter is None:
-                            self._inflight[key] = asyncio.Event()
-                            rescued[key] = self._inflight[key]
-                            break
-                    await waiter.wait()
+        while keys:
+            rescued, keys = await self.__acquire_ownership(keys)
             if rescued:
-                await self.__process_owned(rescued, map_func)
-        finally:
-            await self.__finalize_failure(rescued)
+                try:
+                    await self.__process_owned(rescued, map_func)
+                finally:
+                    await self.__finalize_failure(rescued)
+            elif keys:
+                async with self._lock:
+                    waiter = self._inflight.get(keys[0])
+                if waiter is not None:
+                    await waiter.wait()
 
     async def __enter_map(self) -> None:
         """Track active map calls so cache pruning happens only after quiescence."""

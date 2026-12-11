@@ -4,17 +4,14 @@ Refer to [AGENTS.md](https://github.com/microsoft/openaivec/blob/main/AGENTS.md)
 
 ## Validate documentation
 
-Install the documentation dependencies and check for broken links, malformed
-docstrings, and other MkDocs warnings before submitting documentation changes:
+Use the [Lean and MkDocs build commands](https://github.com/microsoft/openaivec/tree/main/formal)
+to verify the models, generate the [contract verification page](verification.md),
+and check links and docstrings. When a guide, notebook, or model theorem changes,
+update its entry in the coverage inventory.
 
-```bash
-uv sync --group docs
-uv run mkdocs build --strict -d site
-```
-
-The generated `site/` directory is gitignored. The Pages workflow runs the
-same strict build for documentation pull requests without uploading or
-deploying them. Tagged builds publish only after the strict build succeeds.
+CI generates the verification page before building MkDocs. Pull requests
+attach the built site as a documentation preview. Builds on `main` and version
+tags publish to Pages after verification and the strict site build succeed.
 
 ## Updating dependencies safely
 

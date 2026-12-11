@@ -14,12 +14,13 @@ from openaivec.task.table import FillNaResponse, fillna
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("missing_response", [None, FillNaResponse(output=None)])
 @pytest.mark.asyncio
-async def test_fillna_duplicate_labels_only_update_missing_positions(monkeypatch, asynchronous):
+async def test_fillna_duplicate_labels_only_update_missing_positions(monkeypatch, asynchronous, missing_response):
     def fake_task(self, task, **kwargs):
         assert self._obj.index.tolist() == [17, 17, 99]
         assert json.loads(_df_rows_to_json_series(self._obj).iloc[0]) == {"value": None, "context": 1}
-        return [FillNaResponse(output="first"), FillNaResponse(output=None), FillNaResponse(output="last")]
+        return [FillNaResponse(output="first"), missing_response, FillNaResponse(output="last")]
 
     async def fake_async_task(self, task, **kwargs):
         return fake_task(self, task, **kwargs)

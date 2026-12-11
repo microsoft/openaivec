@@ -2,7 +2,9 @@
 
 The DuckDB integration provides SQL UDFs for responses, embeddings, prepared
 tasks, parsing, and token counting. The table below shows how to use the main
-pandas features from DuckDB.
+pandas features from DuckDB. Registration is scoped to the supplied connection.
+Each AI UDF keeps a bounded in-memory cache across its Arrow batches. A separate
+registration creates a separate cache.
 
 | pandas feature | DuckDB equivalent |
 | --- | --- |
@@ -88,9 +90,12 @@ conn.sql("SELECT parse_review_auto(review) AS parsed FROM reviews")
 ```
 
 `parse_udf` infers the schema when it is registered. The sample excludes SQL
-`NULL` values and is bounded by `max_examples` (default 100). An explicit
-`response_format` skips inference. `max_retries` controls total inference
-attempts; `max_validation_retries` controls additional extraction corrections.
+`NULL` values before applying `max_examples` (default 100). The sample requires
+at least one non-NULL value. Inference requires both source names. Passing
+`response_format=str` declares `VARCHAR`, and passing a Pydantic model declares a
+`STRUCT`. Either explicit format skips inference. `max_retries` controls total
+inference attempts. `max_validation_retries` controls additional extraction
+corrections during SQL execution.
 
 ## Token counts and complete rows
 
@@ -117,27 +122,32 @@ conn.sql("SELECT parse_review_row(to_json(t)) FROM reviews AS t")
 ```
 
 `count_tokens_udf` uses the same configured `tiktoken.Encoding` as the pandas
-accessor and returns SQL `NULL` for SQL `NULL` input. Structured outputs from
-`responses_udf`, `task_udf`, and `parse_udf` are native DuckDB `STRUCT` values;
-read fields with `my_udf(text).field_name` or expand a stored STRUCT column
-with `parsed.*`.
+accessor and returns `BIGINT` counts. The AI UDFs and `count_tokens_udf`
+preserve SQL `NULL` input at its original position and send only non-NULL inputs
+to the model or tokenizer. An absent parsed response also produces SQL `NULL`.
+`embeddings_udf` returns `FLOAT[]`. Structured outputs are native DuckDB `STRUCT`
+values. Read fields with `my_udf(text).field_name` or expand a stored `STRUCT`
+column with `parsed.*`.
 
 ## Similarity search and generated DDL
 
 `similarity_search(conn, "documents", "queries", top_k=3)` returns
 `query_id`, `query_text`, `target_text`, and `score`, ordered by query row and
-descending score. `query_id` is a 1-based position assigned during the query
-table scan (not a persistent key or a guaranteed order across scans); duplicate
-query text still receives an independent top-k ranking. `top_k` must be a
-positive integer and is passed as a SQL parameter.
+descending score. `query_id` is a 1-based scan position and can change across
+scans. Duplicate query text receives an independent ranking for each query row.
+Each query returns at most `top_k` targets. Ties have unspecified order and DuckDB
+applies the connection's default NULL ordering. `top_k` must be a positive integer
+and is passed as a SQL parameter.
 
 `pydantic_to_duckdb_ddl(Model, "schema.table")` quotes each table/column
 identifier, including nested STRUCT fields. Table names may be unqualified or
 qualified as `schema.table` or `catalog.schema.table`; use DuckDB double quotes
 around a part to include a literal dot (for example, `"my.schema".items`).
 Spaces and reserved words are supported. Embedded double quotes in field names
-are escaped; SQL expressions and statement separators in identifiers are
-rejected. Both `typing.Optional[T]` and `T | None` map to the same DuckDB and
-Spark type; unions of distinct non-null types are unsupported.
+are escaped. SQL expressions and statement separators in identifiers are
+rejected. `typing.Optional[T]` and `T | None` both map to DuckDB's type for `T`.
+A union with multiple non-null alternatives raises `ValueError`. `list[T]` maps
+to an array, a dict to `JSON`, and a nested model to `STRUCT`. The generated DDL
+maps field types and leaves columns nullable, including required Pydantic fields.
 
 ::: openaivec.duckdb_ext

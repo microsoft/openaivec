@@ -89,8 +89,9 @@ newly created path in place, label it incomplete, and report it.
 ```python
 import duckdb
 
-conn = duckdb.connect()
-conn.execute("SET autoinstall_known_extensions = false")
+conn = duckdb.connect(
+    config={"autoinstall_known_extensions": False, "temp_directory": ""}
+)
 available_extensions = conn.sql(
     """
     SELECT extension_name, installed, loaded

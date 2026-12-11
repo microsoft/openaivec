@@ -560,6 +560,7 @@ class OpenAIVecDataFrameAccessor:
             ```
 
         Note:
+            An absent prediction or a null ``output`` leaves that cell missing.
             If the target column has no missing values, the original DataFrame
             is returned unchanged.
         """
@@ -572,14 +573,14 @@ class OpenAIVecDataFrameAccessor:
 
         task: PreparedTask = _pkg.fillna(self._obj, target_column_name, max_examples)
 
-        filled_values: list[FillNaResponse] = missing_rows.ai.task(
+        filled_values: list[FillNaResponse | None] = missing_rows.ai.task(
             task=task, batch_size=batch_size, show_progress=show_progress
         )
 
         df = self._obj.copy()
         column_position = df.columns.get_loc(target_column_name)
         for position, result in zip(missing_positions, filled_values):
-            if result.output is not None:
+            if result is not None and result.output is not None:
                 df.iat[position, column_position] = result.output
 
         return df

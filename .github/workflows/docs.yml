@@ -4,9 +4,15 @@ on:
   pull_request:
     paths:
       - ".github/workflows/docs.yml"
+      - "README.md"
       - "docs/**"
+      - "formal/**"
       - "mkdocs.yml"
-      - "skills/openaivec-skill/**/*.md"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "skills/openaivec-skill/**"
+      - "src/**"
+      - "tests/**"
   push:
     branches:
       - "main"
@@ -14,9 +20,15 @@ on:
       - "v*.*.*"
     paths:
       - ".github/workflows/docs.yml"
+      - "README.md"
       - "docs/**"
+      - "formal/**"
       - "mkdocs.yml"
-      - "skills/openaivec-skill/**/*.md"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "skills/openaivec-skill/**"
+      - "src/**"
+      - "tests/**"
   workflow_dispatch:
 
 permissions:
@@ -33,6 +45,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -40,11 +54,66 @@ jobs:
           enable-cache: true
           python-version: "3.11"
 
+      - name: Install pinned Lean toolchain
+        run: |
+          set -euo pipefail
+          toolchain="$(cat formal/lean-toolchain)"
+          test "$toolchain" = "leanprover/lean4:v4.36.0"
+          version="${toolchain#leanprover/lean4:v}"
+          release="lean-${version}-linux"
+          archive="$RUNNER_TEMP/$release.tar.zst"
+          curl --fail --location --retry 3 \
+            "https://github.com/leanprover/lean4/releases/download/v${version}/$release.tar.zst" \
+            --output "$archive"
+          echo "2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb  $archive" | sha256sum --check
+          tar --zstd -xf "$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$release/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Lean contracts and generate documentation
+        env:
+          OPENAIVEC_THEOREM_REPORT: ${{ runner.temp }}/openaivec-theorems.json
+          OPENAIVEC_TASK_CONFORMANCE: ${{ runner.temp }}/openaivec-task-conformance.json
+          OPENAIVEC_INTEGRATIONS_CONFORMANCE: ${{ runner.temp }}/openaivec-integrations-conformance.json
+          OPENAIVEC_EXECUTION_CONFORMANCE: ${{ runner.temp }}/openaivec-execution-conformance.json
+        run: |
+          lake --dir formal build OpenAIVec
+          (cd formal && lake env lean -DwarningAsError=true Verify.lean)
+          python formal/render_docs.py "$OPENAIVEC_THEOREM_REPORT"
+
       - name: Install dependencies via uv
         run: uv sync --frozen --group docs
 
+      - name: Compare Lean cases with Python and check notebook sources
+        env:
+          OPENAIVEC_TASK_CONFORMANCE: ${{ runner.temp }}/openaivec-task-conformance.json
+          OPENAIVEC_INTEGRATIONS_CONFORMANCE: ${{ runner.temp }}/openaivec-integrations-conformance.json
+          OPENAIVEC_EXECUTION_CONFORMANCE: ${{ runner.temp }}/openaivec-execution-conformance.json
+        run: >-
+          uv run --frozen pytest
+          tests/core/test_execution_conformance.py
+          tests/core/test_integrations_conformance.py
+          tests/test_documentation_examples.py
+          tests/test_task_catalog.py::test_lean_task_schema_conformance
+
       - name: Build with uv
         run: uv run --frozen mkdocs build --strict -d site
+
+      - name: Capture the verification page preview
+        if: github.event_name == 'pull_request'
+        run: >-
+          google-chrome --headless --no-sandbox --disable-dev-shm-usage
+          --window-size=1440,1100 --screenshot="$PWD/site/verification-preview.png"
+          "file://$PWD/site/verification/index.html"
+
+      - name: Upload documentation preview
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: documentation-preview
+          path: |
+            docs/verification.md
+            site/
+          if-no-files-found: error
 
       - name: Upload to GitHub Pages
         if: github.event_name != 'pull_request'

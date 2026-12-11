@@ -1,12 +1,19 @@
 import importlib
 import inspect
+import json
+import os
+from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import pytest
 from pydantic import BaseModel, ValidationError
 
 from openaivec._model import PreparedTask
+from openaivec._schema.spec import _MAX_ENUM_VALUES, _MIN_ENUM_VALUES
 from openaivec.task import customer_support, get_task, get_task_spec, list_tasks, nlp
+from openaivec.task.table import fillna
+from openaivec.task.table.fillna import _DEFAULT_EXAMPLES, _EXAMPLE_CHAR_BUDGET, _EXAMPLE_TOKEN_BUDGET
 
 EXPECTED_TASK_KEYS = [
     "customer_support.customer_sentiment",
@@ -326,3 +333,83 @@ def test_response_suggestion_formal_tone_is_valid():
 def test_response_suggestion_rejects_unknown_style():
     with pytest.raises(ValueError, match="response_style"):
         customer_support.response_suggestion(response_style="unknown")
+
+
+def test_urgency_prompt_and_schema_accept_exact_non_english_choices():
+    task = customer_support.urgency_analysis(
+        urgency_levels={"緊急": "障害"},
+        response_times={"緊急": "すぐ"},
+        customer_tiers={"優先": "優先サポート"},
+    )
+
+    properties = task.response_format.model_json_schema()["properties"]
+    assert properties["urgency_level"]["const"] == "緊急"
+    assert properties["response_time"]["const"] == "すぐ"
+    assert properties["customer_tier"]["const"] == "優先"
+    for label in ("緊急", "すぐ", "優先"):
+        assert label in task.instructions
+    assert "Use the configured labels exactly" in task.instructions
+    assert "must use English values only: business_impact." in task.instructions
+
+
+
+def _schema_contract(schema: dict[str, Any], root: dict[str, Any]) -> dict[str, Any]:
+    if "$ref" in schema:
+        definition = schema["$ref"].removeprefix("#/$defs/")
+        return _schema_contract(root["$defs"][definition], root)
+    if "anyOf" in schema:
+        return {"anyOf": [_schema_contract(option, root) for option in schema["anyOf"]]}
+    kind = schema["type"]
+    output: dict[str, Any] = {"type": kind}
+    match kind:
+        case "object":
+            output["additionalProperties"] = schema.get("additionalProperties")
+            output["fields"] = [
+                {
+                    "name": name,
+                    "required": name in schema.get("required", []),
+                    "shape": _schema_contract(field, root),
+                }
+                for name, field in schema["properties"].items()
+            ]
+        case "array":
+            output["items"] = _schema_contract(schema["items"], root)
+        case "string":
+            output["choices"] = [schema["const"]] if "const" in schema else schema.get("enum")
+        case "boolean":
+            output["expected"] = schema.get("const")
+        case "integer" | "number":
+            output["minimum"] = schema.get("minimum")
+            output["maximum"] = schema.get("maximum")
+    return output
+
+
+def _model_contract(model: type[BaseModel]) -> dict[str, Any]:
+    schema = model.model_json_schema()
+    return _schema_contract(schema, schema)
+
+
+def test_lean_task_schema_conformance():
+    path = os.environ.get("OPENAIVEC_TASK_CONFORMANCE")
+    if path is None:
+        pytest.skip("Set OPENAIVEC_TASK_CONFORMANCE to the JSON emitted by the Lean verification job.")
+    contract = json.loads(Path(path).read_text(encoding="utf-8"))
+    assert contract["enum_limits"] == [_MIN_ENUM_VALUES, _MAX_ENUM_VALUES]
+    assert [task["key"] for task in contract["tasks"]] == list_tasks()
+    for task in contract["tasks"]:
+        spec = get_task_spec(task["key"])
+        assert task["domain"] == spec.domain
+        assert task["class"] == spec.response_format.__name__
+        assert task["schema"] == _model_contract(spec.response_format), spec.key
+
+    translation = nlp.multilingual_translation(target_languages=["ja", "is", "zh_tw"])
+    assert contract["selected_translation"] == _model_contract(translation.response_format)
+    urgency = customer_support.urgency_analysis(
+        urgency_levels={"緊急": "障害", "通常": "一般", "簡易": "案内"},
+        response_times={"緊急": "すぐ", "通常": "数日", "簡易": "数日"},
+        customer_tiers={"優先": "優先サポート"},
+    )
+    assert contract["configured_urgency"] == _model_contract(urgency.response_format)
+
+    assert inspect.signature(fillna).parameters["improve_prompt"].default is False
+    assert contract["imputation_limits"] == [_DEFAULT_EXAMPLES, _EXAMPLE_CHAR_BUDGET, _EXAMPLE_TOKEN_BUDGET]

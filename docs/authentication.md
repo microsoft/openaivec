@@ -9,11 +9,18 @@ configuration is local to the current Python process.
 | Your Azure OpenAI resource | Azure API key or an authorized Entra identity with `/openai/v1/` | Azure OpenAI |
 | Fabric built-in models | `openaivec.setup_fabric()` for driver-local calls; `openaivec.spark_ext.setup_fabric(spark)` for Spark UDFs | Fabric capacity |
 
-Without explicit client registration, a usable `OPENAI_API_KEY` takes precedence.
-Otherwise, `AZURE_OPENAI_BASE_URL` selects Azure: an Azure API key takes precedence
-over a service-principal secret or `DefaultAzureCredential`. Set environment variables
-before importing `openaivec`. Existing clients are cached; changing environment
-variables does not reconfigure them.
+An explicitly registered client or Fabric setup takes precedence over environment
+credentials for its configured client type. With default registrations, a usable
+`OPENAI_API_KEY` wins. Otherwise, a nonempty `AZURE_OPENAI_BASE_URL` selects Azure.
+A usable Azure API key then takes precedence over Entra ID. Empty values and the
+Fabric-managed API key placeholder are ignored as API keys. The Entra route uses a
+configured service principal or, if no secret is configured, `DefaultAzureCredential`.
+
+Set environment variables before importing `openaivec` so registration diagnostics
+reflect the intended settings. Credential values are read lazily and cached as
+they resolve. Changing the environment does not reconfigure a resolved client.
+Start a new process after changing its environment or explicitly register new
+clients.
 
 ## Fabric built-in models
 
@@ -60,10 +67,10 @@ the name of a deployment in your own Azure resource.
 
 ### Spark UDFs
 
-Install only `openaivec==2.6.0` in a **Fabric Environment** and let the package's runtime
-dependencies resolve during Full publication. Use the [Environment setup below](#validated-environment),
-publish, attach the Environment to the notebook, and start a new
-session. Fabric's `%pip` installs on the driver and executors, but is session-scoped
+Install `openaivec` in a **Fabric Environment** and let the package's runtime
+dependencies resolve during Full publication. The [validated setup below](#validated-environment)
+describes the historical 2.6.0 configuration. Publish, attach the Environment to
+the notebook, and start a new session. Fabric's `%pip` installs on the driver and executors, but is session-scoped
 and disabled in pipeline runs by default; `!pip` installs only on the driver.
 Do not install `openaivec[spark]` in Fabric: the platform supplies PySpark, SynapseML,
 and NotebookUtils.
@@ -204,7 +211,9 @@ an unused async client solely to close it on runtimes without the async helper.
 Use `OpenAI` / `AsyncOpenAI` with a base URL ending in `/openai/v1/`. Both
 `https://RESOURCE.openai.azure.com/openai/v1/` and
 `https://RESOURCE.services.ai.azure.com/openai/v1/` are supported. This v1 route does
-not require a dated API version. Model parameters refer to your deployment names.
+not require a dated API version. The default provider also normalizes a resource
+root or a URL ending in `/openai` to `/openai/v1/`. Model parameters refer to your
+deployment names.
 
 For Entra authentication, grant the actual inference identity
 `Cognitive Services OpenAI User` at the resource scope. Allow time for RBAC propagation.

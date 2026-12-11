@@ -1,28 +1,58 @@
 # Pandas Extension
 
+## Row alignment and return types
+
+Import `openaivec.pandas_ext` to register the `.ai` and `.aio` accessors.
+`responses`, `task`, and `parse` return one result per input position and
+preserve the original index, including duplicate labels. Series methods pass
+individual text values. DataFrame methods serialize the complete row to JSON
+without including its index, and return a Series named `record`. A missing
+parsed response occupies its original position.
+
+`Series.ai.embeddings()` and `await Series.aio.embeddings()` return
+Arrow-backed fixed-size lists of `float32` values. An empty input returns an
+empty object-dtype Series. Embeddings require non-empty text per input.
+`Series.ai.count_tokens()` requires text and uses the configured tokenizer.
+`DataFrame.ai.similarity(left, right)` computes cosine similarity per row and
+returns `NaN` if either vector has zero norm.
+
+`Series.ai.extract()` expands dicts and Pydantic models into columns, prefixes
+the field names when the Series has a non-empty name, and preserves the index.
+A missing result contributes an empty record. `DataFrame.ai.extract(column)`
+replaces the selected column with those fields while keeping the other columns.
+
+`DataFrame.aio.assign()` evaluates assignments in keyword order, awaiting
+callable results when needed. Later assignments can use earlier columns.
+
 ## Filling missing values
 
 `df.ai.fillna("column")` and `await df.aio.fillna("column")` fill only missing
-cells and preserve index labels, including duplicate labels. They construct a
-local few-shot task by default: **no prompt-improvement API call** occurs before
-row processing. The default is eight deterministically sampled examples, with
-at most 6,000 characters and an estimated 1,500 tokens of example content.
-Large individual rows that do not fit either budget are skipped; if none fit,
-the task uses zero-shot instructions.
-Input examples are complete JSON rows with the target value set to null, just
-like the runtime input. Outputs contain only an `output` field.
+cells and preserve index labels, including duplicate labels. The target name must
+identify a single column. The accessors prepare the few-shot task locally by
+default. The task requires at least one nonmissing value in the target column.
+It uses up to eight deterministically sampled examples by default, with
+at most 6,000 characters and an estimated 1,500 tokens of example content,
+including the example formatting allowance. The sampler skips duplicate
+input/output examples and candidates that would exceed either budget. If no
+examples fit, the task uses zero-shot instructions. Each example and runtime
+input is a complete JSON row with the target value set to null. The response
+has a single `output` field. A null `output` or an absent parsed response leaves
+the cell missing. A column with no missing values requires no task or model call.
 
 For optional LLM prompt refinement, prepare the task explicitly with
 `openaivec.task.table.fillna(df, "column", improve_prompt=True)` before
 executing it with `df[df["column"].isna()].ai.task(task)` or awaiting
 `df[df["column"].isna()].aio.task(task)`. Refinement is synchronous, opt-in,
-and uses the same bounded examples; it is not run inside async `fillna`.
-When applying the task results yourself, assign by **row position**, not index
-label, to avoid overwriting nonmissing rows sharing a label.
+and uses the same bounded examples. It requires at least one example that fits.
+When applying the task results yourself, assign by **row position** so nonmissing
+rows sharing an index label keep their values.
 
 For explicitly managed `responses_with_cache`, `task_with_cache`, or
 `parse_with_cache` calls, include `None` in the cache's value type: a response
 without a parsed result is cached as `None` by both sync and async accessors.
+Reuse an explicitly managed cache for the same operation configuration and clear
+it when finished. The input text or serialized row is a cache key, so separate
+caches are needed for requests with different instructions, models, or options.
 
 ## Configuration
 

@@ -144,22 +144,30 @@ async def test_cancellation_while_waiting_for_shared_semaphore():
 
 
 @pytest.mark.asyncio
-async def test_cancellation_releases_rescued_keys_while_waiting_for_other_owner():
+async def test_cancellation_releases_rescued_keys_during_recovery():
     cache = AsyncBatchCache[str, str](show_progress=False)
     inflight: dict[str, asyncio.Event] = getattr(cache, "_inflight")
     abandoned = asyncio.Event()
     busy = asyncio.Event()
     inflight.update(abandoned=abandoned, busy=busy)
 
+    started = asyncio.Event()
+
+    async def blocked(items: list[str]) -> list[str]:
+        assert items == ["abandoned"]
+        started.set()
+        await asyncio.Future()
+        return items
+
     async def succeed(items: list[str]) -> list[str]:
         return items
 
-    waiter = asyncio.create_task(cache.map(["abandoned", "busy"], succeed))
+    waiter = asyncio.create_task(cache.map(["abandoned", "busy"], blocked))
     try:
         await asyncio.sleep(0)
         del inflight["abandoned"]
         abandoned.set()
-        await asyncio.sleep(0)
+        await asyncio.wait_for(started.wait(), 2)
         rescued = inflight["abandoned"]
         assert rescued is not abandoned
         waiter.cancel()
@@ -171,6 +179,55 @@ async def test_cancellation_releases_rescued_keys_while_waiting_for_other_owner(
     finally:
         waiter.cancel()
         await asyncio.gather(waiter, return_exceptions=True)
+        await cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_waiters_with_different_key_order_recover_without_a_cycle():
+    cache = AsyncBatchCache[str, str](show_progress=False)
+    inflight: dict[str, asyncio.Event] = getattr(cache, "_inflight")
+
+    class ObservedEvent(asyncio.Event):
+        def __init__(self, wait_count: int = 1):
+            super().__init__()
+            self.wait_count = wait_count
+            self.waiting = asyncio.Event()
+
+        async def wait(self) -> bool:
+            self.wait_count -= 1
+            if self.wait_count == 0:
+                self.waiting.set()
+            return await super().wait()
+
+    first, second, gate = ObservedEvent(), ObservedEvent(), ObservedEvent(2)
+    inflight.update(first=first, second=second, gate=gate)
+
+    async def succeed(items: list[str]) -> list[str]:
+        return items
+
+    first_order = ["first", "gate", "second"]
+    second_order = ["second", "gate", "first"]
+    waiters = [
+        asyncio.create_task(cache.map(first_order, succeed)),
+        asyncio.create_task(cache.map(second_order, succeed)),
+    ]
+    try:
+        await asyncio.wait_for(first.waiting.wait(), 2)
+        await asyncio.wait_for(second.waiting.wait(), 2)
+        del inflight["first"]
+        first.set()
+        del inflight["second"]
+        second.set()
+        await asyncio.wait_for(gate.waiting.wait(), 2)
+        cache.cache["gate"] = "gate"
+        del inflight["gate"]
+        gate.set()
+        assert await asyncio.wait_for(asyncio.gather(*waiters), 2) == [first_order, second_order]
+        assert inflight == {}
+    finally:
+        for waiter in waiters:
+            waiter.cancel()
+        await asyncio.gather(*waiters, return_exceptions=True)
         await cache.clear()
 
 

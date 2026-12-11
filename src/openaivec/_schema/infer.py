@@ -9,7 +9,7 @@ examples plus an *instructions* statement into:
      freezes the agreed schema contract (no additions / renames / omissions).
 3. A dynamically generated Pydantic model mirroring the hierarchical schema,
      enabling immediate typed parsing with the OpenAI Responses API.
-4. A ``PreparedTask`` wrapper (``InferredSchema.task``) for downstream batched
+4. A ``PreparedTask`` wrapper (``SchemaInferenceOutput.task``) for downstream batched
      responses / structured extraction flows in pandas or Spark.
 
 Core goals:
@@ -21,21 +21,21 @@ Core goals:
 * Avoid outcome / target label leakage in predictive (feature engineering)
     contexts by explicitly excluding direct target restatements.
 
-This module is intentionally **internal** (``__all__ = []``). Public users
-should interact through higher‑level batch APIs once a schema has been inferred.
+The top-level package re-exports the inferers and their input and output
+types. Inferred tasks can then be reused through the batch APIs.
 
-Design constraints (updated):
+Schema contract:
 * Root: single ``ObjectSpec`` (UpperCamelCase name) containing one or more fields.
 * Field types: string | integer | float | boolean | enum | object |
     string_array | integer_array | float_array | boolean_array | enum_array | object_array
 * Arrays are homogeneous lists of their base type.
-* Nested objects / arrays of objects are allowed when semantically cohesive; keep
-    depth shallow and avoid gratuitous nesting.
+* Nested objects and arrays of objects validate their fields recursively.
+    The inference prompt favors shallow, semantically cohesive groups.
 * Enumerations use ``enum_spec`` with explicit ``name`` (UpperCamelCase) and
     exact string label values, preserved in first-seen order.
-* Field names: lower_snake_case; unique per containing object.
-* Boolean names: affirmative 'is_' prefix.
-* Numeric (integer/float) names encode unit / measure suffix (e.g. *_count, *_ratio, *_ms).
+* Field names use lower_snake_case and are unique per containing object.
+* The inference prompt favors affirmative 'is_' prefixes for boolean fields and
+    unit suffixes for numeric fields (e.g. *_count, *_ratio, *_ms).
 * Validation retries ensure a structurally coherent suggestion before returning.
 
 Example (conceptual):
@@ -52,8 +52,8 @@ Example (conceptual):
         Model = schema.model  # dynamic Pydantic model
         task = schema.task    # PreparedTask for batch extraction
 
-The implementation purposefully does *not* emit or depend on JSON Schema; the
-authoritative contract is the recursive ``ObjectSpec`` tree.
+The recursive ``ObjectSpec`` tree defines the contract used to build the
+Pydantic model and its structured-output schema.
 """
 
 from dataclasses import dataclass
@@ -65,7 +65,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from openaivec._model import PreparedTask
 from openaivec._retry import RetryPolicy, call_with_retry, call_with_retry_async, retry_deadline
-from openaivec._schema.spec import _MAX_ENUM_VALUES, _MIN_ENUM_VALUES, ObjectSpec, _build_model
+from openaivec._schema.spec import _MAX_ENUM_VALUES, _MIN_ENUM_VALUES, ObjectSpec, _build_model, _enum_values
 
 # Internal module: explicitly not part of public API
 __all__: list[str] = []
@@ -75,9 +75,9 @@ class SchemaInferenceOutput(BaseModel):
     """Result of a schema inference round.
 
     Contains the normalized *instructions*, objective *examples_summary*, the root
-    hierarchical ``object_spec`` contract, and the canonical reusable
-    ``inference_prompt``. The prompt MUST be fully derivable from the other
-    components (no new unstated facts) to preserve traceability.
+    hierarchical ``object_spec`` contract, and the inference prompt. Successful
+    inference regenerates the extraction prompt from the validated object spec.
+    The ``task`` property also rebuilds it from the object spec when reused.
 
     Attributes:
         instructions: Unambiguous restatement of the user's objective.
@@ -87,8 +87,8 @@ class SchemaInferenceOutput(BaseModel):
             recurring evidence (or explicit gaps) anchoring extraction scope.
         object_spec: Root ``ObjectSpec`` (UpperCamelCase name) whose ``fields``
             recursively define the extraction schema.
-        inference_prompt: Canonical instructions enforcing exact field names,
-            hierarchy, and types (no additions/removals/renames).
+        inference_prompt: Stored prompt. Successful inference supplies the
+            canonical field contract. Loading JSON preserves the serialized value.
     """
 
     instructions: str = Field(
@@ -133,7 +133,7 @@ class SchemaInferenceOutput(BaseModel):
             path (str): Path to a UTF‑8 JSON document previously produced via ``save``.
 
         Returns:
-            InferredSchema: Reconstructed instance.
+            SchemaInferenceOutput: Reconstructed instance.
         """
         with open(path, "r", encoding="utf-8") as f:
             return cls.model_validate_json(f.read())
@@ -219,7 +219,8 @@ Task:
 Rules:
 - Root and nested objects: UpperCamelCase name and at least one field.
 - Field names: lower snake_case, unique within each object,
-    regex ^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$, no subjective adjectives.
+    regex ^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$, excluding the reserved name 'model_config'.
+    Avoid subjective adjectives.
 - Field types: string | integer | float | boolean | enum | object | string_array | integer_array | float_array |
     boolean_array | enum_array | object_array
     * *_array are homogeneous lists of their primitive / enum / object base type.
@@ -231,8 +232,9 @@ Rules:
     Integer bounds must be whole numbers. Only boolean fields may declare boolean_value (true or false).
     nullable=true allows null but never makes a field optional or omittable.
     Descriptions are semantic guidance, not machine-enforced validation constraints.
-- Numeric (integer|float) names encode explicit unit/measure suffix (e.g. *_count, *_seconds, *_usd, *_ratio, *_score).
-- Boolean names start with 'is_' followed by positive predicate (no negations like is_not_*).
+- Prefer an explicit unit/measure suffix for numeric (integer|float) names
+    (e.g. *_count, *_seconds, *_usd, *_ratio, *_score).
+- Prefer boolean names with 'is_' followed by a positive predicate (no negations like is_not_*).
 - Array field names SHOULD end with '_array' for primitive/enum arrays; object_array
     fields may use plural noun or *_array pattern.
 - Descriptions: concise, objective extraction criteria (no marketing/emotion/speculation).
@@ -241,14 +243,14 @@ Rules:
 - Keep total field count focused (typically <= 16) optimizing for reusable analytical / ML features.
 
 Output contract:
-Return exactly an InferredSchema JSON object with keys:
+Return exactly a SchemaInferenceOutput JSON object with keys:
         - instructions (string)
         - examples_summary (string)
         - examples_instructions_alignment (string)
         - object_spec (ObjectSpec: name, fields[list[FieldSpec]])
         - inference_prompt (string)
-Where each FieldSpec includes: name, type, description, optional enum_spec (for
-enum / enum_array), optional object_spec (for object / object_array).
+Each FieldSpec includes name, type, description, and any applicable enum_spec,
+object_spec, minimum, maximum, boolean_value and nullable values.
 """.strip()
 
 
@@ -291,7 +293,7 @@ def _contract_prompt(spec: ObjectSpec) -> str:
             if field.nullable:
                 details.append("null allowed")
             if field.enum_spec is not None:
-                details.append(f"allowed values: {field.enum_spec.values!r}")
+                details.append(f"allowed values: {_enum_values(field.enum_spec)!r}")
             if field.minimum is not None:
                 details.append(f"minimum: {field.minimum}")
             if field.maximum is not None:
@@ -314,11 +316,11 @@ class SchemaInferer:
         * Issue a structured parsing request with strict instructions.
         * Retry (up to ``max_retries``) when the produced field list violates
           baseline structural rules (duplicate names, unsupported types, etc.).
-        * Return a fully validated ``InferredSchema`` ready for dynamic model
+        * Return a fully validated ``SchemaInferenceOutput`` ready for dynamic model
           generation & downstream batch extraction.
 
-    The inferred schema intentionally avoids JSON Schema intermediates; the
-    authoritative contract is the ordered ``FieldSpec`` list.
+    The recursive ``ObjectSpec`` tree contains the ordered field definitions
+    for constructing the result model.
 
     Attributes:
         client: OpenAI client for calling ``responses.parse``.
@@ -340,7 +342,7 @@ class SchemaInferer:
 
           Workflow:
                 1. Submit ``SchemaInferenceInput`` (JSON) + instructions via
-                    ``responses.parse`` requesting an ``InferredSchema`` object.
+                    ``responses.parse`` requesting a ``SchemaInferenceOutput`` object.
                 2. Attempt dynamic model build (``parsed.build_model()``) which performs recursive
                     structural validation (names, types, enum/object specs) via the dynamic layer.
                 3. Retry (up to ``max_retries``) on validation failure.
@@ -354,7 +356,7 @@ class SchemaInferer:
             **kwargs: Keyword passthrough to ``client.responses.parse``.
 
         Returns:
-            InferredSchema: Fully validated schema (instructions, examples summary,
+            SchemaInferenceOutput: Fully validated schema (instructions, examples summary,
             ordered fields, extraction prompt).
 
         Raises:

@@ -16,11 +16,9 @@ _MIN_ENUM_VALUES = 1
 class FieldSpec(BaseModel):
     name: str = Field(
         description=(
-            "Field name in lower_snake_case. Rules: (1) Use only lowercase letters, numbers, and underscores; "
-            "must start with a letter. (2) For numeric quantities append an explicit unit (e.g. 'duration_seconds', "
-            "'price_usd'). (3) Boolean fields use an affirmative 'is_' prefix (e.g. 'is_active'); avoid negative / "
-            "ambiguous forms like 'is_deleted' (prefer 'is_active', 'is_enabled'). (4) Name must be unique within the "
-            "containing object."
+            "Unique field name within its object. Must match ^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$ and must not be "
+            "'model_config'. Prefer a unit suffix for numeric fields (e.g. 'price_usd') and an affirmative 'is_' "
+            "prefix for booleans (e.g. 'is_active')."
         )
     )
     type: Literal[
@@ -106,9 +104,13 @@ class ObjectSpec(BaseModel):
     )
 
 
+def _enum_values(enum_spec: EnumSpec) -> list[str]:
+    return list(dict.fromkeys(enum_spec.values))
+
+
 def _string_enum(enum_spec: EnumSpec) -> type[Enum]:
     members: dict[str, str] = {}
-    for index, value in enumerate(dict.fromkeys(enum_spec.values), 1):
+    for index, value in enumerate(_enum_values(enum_spec), 1):
         if not value or not value.strip():
             raise ValueError("enum_spec.values must contain non-blank strings.")
         candidate = value.upper()
@@ -170,8 +172,10 @@ def _build_model(model_spec: ObjectSpec) -> type[BaseModel]:
     for field in model_spec.fields:
         constraints = _field_constraints(field)
         # Assert that field names are lower_snake_case
-        if not lower_sname_pattern.match(field.name):
+        if not lower_sname_pattern.fullmatch(field.name):
             raise ValueError(f"Field name '{field.name}' must be in lower_snake_case format (e.g., 'my_field_name').")
+        if field.name == "model_config":
+            raise ValueError("Field name 'model_config' is reserved for Pydantic model configuration.")
 
         # (EnumSpec.name now mandatory; no need to derive a fallback name from the field.)
         match field:
@@ -197,7 +201,7 @@ def _build_model(model_spec: ObjectSpec) -> type[BaseModel]:
             case FieldSpec(name=name, type="enum", description=description, enum_spec=enum_spec, object_spec=None) if (
                 enum_spec
                 and _MIN_ENUM_VALUES <= len(enum_spec.values) <= _MAX_ENUM_VALUES
-                and upper_camel_pattern.match(enum_spec.name)
+                and upper_camel_pattern.fullmatch(enum_spec.name)
             ):
                 enum_type = _string_enum(enum_spec)
                 output_fields[name] = (enum_type, Field(description=description))
@@ -207,20 +211,20 @@ def _build_model(model_spec: ObjectSpec) -> type[BaseModel]:
             ) if (
                 enum_spec
                 and _MIN_ENUM_VALUES <= len(enum_spec.values) <= _MAX_ENUM_VALUES
-                and upper_camel_pattern.match(enum_spec.name)
+                and upper_camel_pattern.fullmatch(enum_spec.name)
             ):
                 enum_type = _string_enum(enum_spec)
                 output_fields[name] = (GenericAlias(list, enum_type), Field(description=description))
 
             case FieldSpec(
                 name=name, type="object", description=description, enum_spec=None, object_spec=nested_object_spec
-            ) if nested_object_spec and upper_camel_pattern.match(nested_object_spec.name):
+            ) if nested_object_spec and upper_camel_pattern.fullmatch(nested_object_spec.name):
                 nested_model = _build_model(nested_object_spec)
                 output_fields[name] = (nested_model, Field(description=description))
 
             case FieldSpec(
                 name=name, type="object_array", description=description, enum_spec=None, object_spec=nested_object_spec
-            ) if nested_object_spec and upper_camel_pattern.match(nested_object_spec.name):
+            ) if nested_object_spec and upper_camel_pattern.fullmatch(nested_object_spec.name):
                 nested_model = _build_model(nested_object_spec)
                 output_fields[name] = (GenericAlias(list, nested_model), Field(description=description))
 
@@ -252,7 +256,7 @@ def _build_model(model_spec: ObjectSpec) -> type[BaseModel]:
                 type="enum",
                 enum_spec=enum_spec,
                 object_spec=None,
-            ) if enum_spec and not upper_camel_pattern.match(enum_spec.name):
+            ) if enum_spec and not upper_camel_pattern.fullmatch(enum_spec.name):
                 raise ValueError(
                     (f"Field '{name}': enum_spec.name '{enum_spec.name}' invalid – must match ^[A-Z][A-Za-z0-9]*$")
                 )
@@ -293,7 +297,7 @@ def _build_model(model_spec: ObjectSpec) -> type[BaseModel]:
                 type="enum_array",
                 enum_spec=enum_spec,
                 object_spec=None,
-            ) if enum_spec and not upper_camel_pattern.match(enum_spec.name):
+            ) if enum_spec and not upper_camel_pattern.fullmatch(enum_spec.name):
                 raise ValueError(
                     (f"Field '{name}': enum_spec.name '{enum_spec.name}' invalid – must match ^[A-Z][A-Za-z0-9]*$")
                 )
@@ -332,7 +336,7 @@ def _build_model(model_spec: ObjectSpec) -> type[BaseModel]:
                 type="object" | "object_array",
                 enum_spec=enum_spec,
                 object_spec=field_object_spec,
-            ) if field_object_spec is not None and not upper_camel_pattern.match(field_object_spec.name):
+            ) if field_object_spec is not None and not upper_camel_pattern.fullmatch(field_object_spec.name):
                 raise ValueError(
                     (
                         f"Field '{name}': object_spec.name '{field_object_spec.name}' must be UpperCamelCase "

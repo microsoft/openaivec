@@ -197,8 +197,8 @@ class AsyncOpenAIVecSeriesAccessor:
                 underlying client.
 
         Returns:
-            pandas.Series: Series whose values are ``np.ndarray`` objects
-                (dtype ``float32``).
+            pandas.Series: Arrow-backed Series of fixed-size float32 lists. Empty
+                inputs return an empty object-dtype Series.
 
         Note:
             This is an asynchronous method and must be awaited.
@@ -262,8 +262,8 @@ class AsyncOpenAIVecSeriesAccessor:
                 underlying client.
 
         Returns:
-            pandas.Series: Series whose values are ``np.ndarray`` objects
-                (dtype ``float32``).
+            pandas.Series: Arrow-backed Series of fixed-size float32 lists. Empty
+                inputs return an empty object-dtype Series.
 
         Note:
             This is an asynchronous method and must be awaited.

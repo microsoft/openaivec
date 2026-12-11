@@ -5,9 +5,11 @@ every inference attempt. The asynchronous variant does not create or resolve a
 synchronous client and propagates cancellation to the active request.
 
 `max_retries=8` means at most eight total schema inference attempts, not eight
-additional retries. It must be at least one. Missing parsed output, SDK schema
-validation errors, and invalid generated models receive bounded correction
-feedback. Unrelated API or configuration errors propagate immediately.
+additional retries. It must be at least one. Missing parsed output, Pydantic
+validation errors raised by the SDK, and invalid generated model definitions
+receive bounded correction feedback. Each attempt sees the latest five
+validation errors at most. Unrelated API or configuration errors propagate
+immediately.
 
 The pandas `series.ai.infer_schema()` and `await series.aio.infer_schema()`
 methods forward API parameters such as `store`, `timeout`, `temperature`, and
@@ -26,12 +28,18 @@ Spark and DuckDB `infer_schema()` also accept `max_retries`, `retry_policy`,
 and API options. DuckDB infers from a bounded, non-NULL table column sample
 before registering a UDF because the SQL return type must be known in advance.
 
-Generated schemas require at least one field in every object, use exact
-case-sensitive string enum values (1–24 raw labels), and reject unknown fields
-at the root and in nested objects. Exact duplicate enum values are removed in
-first-seen order; labels that cannot be used as Python member names retain their
-original JSON values under generated member names. A field marked `nullable`
-still must appear in the output, but may contain `null`.
+Generated schemas require at least one field in each object and reject unknown
+fields at every depth. Object and enum class names use `^[A-Z][A-Za-z0-9]*$`.
+Field names use `^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$` and must be unique within the
+containing object. The name `model_config` is reserved by Pydantic. Unit suffixes
+for numeric fields and affirmative `is_` prefixes for boolean fields are prompt
+guidance.
+
+Enum and enum-array fields accept 1–24 non-blank labels before deduplication.
+The model and extraction prompt use exact case-sensitive string labels and
+keep the first occurrence of each label. Generated Python member names retain
+the original JSON values, including labels that contain spaces or punctuation.
+Every declared field is required. A field marked `nullable` may contain `null`.
 
 `FieldSpec.minimum` and `maximum` enforce inclusive, finite numeric bounds;
 integer bounds must be whole numbers. `FieldSpec.boolean_value` enforces a
@@ -40,9 +48,14 @@ fail model construction. Descriptions provide **semantic guidance only**; they
 do not impose additional runtime constraints. The extraction prompt's field
 contract is generated from the validated specification rather than trusting
 the model's independently generated `inference_prompt`. Extraction validation
-errors, including unexpected fields, use the existing bounded correction path
-controlled by `max_validation_retries`. User-supplied explicit Pydantic models
-keep their own configuration and are not modified.
+errors, including unexpected fields, use the bounded correction path controlled by `max_validation_retries`.
+Explicit Pydantic models determine how their output is validated.
+
+`SchemaInferenceOutput.model` builds a fresh model class on each access.
+`save()` and `load()` round-trip the stored JSON, including the stored prompt.
+Access `schema.task` to reuse the canonical instruction/model pair. It builds
+both from the object spec, including when the stored JSON came from an older
+version.
 
 ```python
 import openaivec

@@ -185,8 +185,8 @@ class OpenAIVecSeriesAccessor:
                 underlying client.
 
         Returns:
-            pandas.Series: Series whose values are ``np.ndarray`` objects
-                (dtype ``float32``).
+            pandas.Series: Arrow-backed Series of fixed-size float32 lists. Empty
+                inputs return an empty object-dtype Series.
         """
         client: BatchEmbeddings = BatchEmbeddings(
             client=CONTAINER.resolve(OpenAI),
@@ -240,8 +240,8 @@ class OpenAIVecSeriesAccessor:
                 underlying client.
 
         Returns:
-            pandas.Series: Series whose values are ``np.ndarray`` objects
-                (dtype ``float32``).
+            pandas.Series: Arrow-backed Series of fixed-size float32 lists. Empty
+                inputs return an empty object-dtype Series.
         """
         return self.embeddings_with_cache(
             cache=BatchCache(
@@ -653,8 +653,7 @@ class OpenAIVecSeriesAccessor:
     def count_tokens(self) -> pd.Series:
         """Count ``tiktoken`` tokens per element.
 
-        Uses ``encode_batch`` for vectorized tokenization when available,
-        falling back to per-element ``map`` otherwise.
+        Uses the configured encoding’s ``encode_batch`` for string values.
 
         Example:
             ```python
