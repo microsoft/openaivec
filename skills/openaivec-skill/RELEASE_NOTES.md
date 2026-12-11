@@ -1,34 +1,27 @@
-# openaivec-skill 1.3.1 - OSS business bulk-processing assistant
+# openaivec-skill 2.0.0 - Python 3.11 and bulk workflow fixes
 
-This patch clarifies that openaivec-skill is **MIT-licensed open source**.
-Installation guidance names its upstream repository without implying vendor
-certification, endorsement, product status, or commercial support. The bulk
-execution behavior introduced in 1.3.0 is unchanged.
+openaivec-skill is MIT-licensed open source. It helps business users preview and
+approve bulk classification, extraction, summarization, translation, and
+matching before processing documents or table rows.
 
-## Process large tables and document folders through guided choices
+## Upgrade requirement
 
-Business users describe the outcome, select the source, review a small
-preview, and approve the full run. The assistant handles code and processing
-settings instead of asking users to write SQL or tune concurrency.
+Version 2.0.0 requires Python 3.11 or later. The readiness check rejects
+Python 3.10, which version 1.3.1 supported. If your workspace still uses Python
+3.10, arrange an approved runtime upgrade before installing 2.0.0.
 
-- **No explicit invocation required:** bulk text/document requests and suitable
-  opportunities discovered during authorized inspection activate the guidance.
-- **Text classification at scale:** organize surveys, reviews, support tickets,
-  sales notes, and product descriptions by topic, sentiment, or other agreed
-  categories. Extraction, summaries, translation, and semantic matching are
-  also supported.
-- **Efficient bulk execution:** reuse duplicate inputs and accepted preview
-  results, retain every source row and identifier, and report checkpoints
-  during long runs.
-- **Business-language interaction:** meaningful choices and short previews,
-  with implementation details kept in the background.
-- **Explicit safety gates:** approve data transmission, billable previews and
-  full runs, and exact new output destinations. No silent source changes,
-  software installation, or persistent checkpoints.
+## Bulk processing fixes
 
-Actual throughput and charges depend on the input and selected service.
-This release does not promise a fixed speedup or route numeric-only
-analytics, ordinary conversion, or workbook formatting to AI unnecessarily.
+- The bulk runner now follows DuckDB's case-insensitive identifier matching
+  when it validates the temporary source table and required columns. It
+  rejects case variants of the reserved output column `ai_result` and
+  generated table names that collide with existing tables or views.
+- The DuckDB guide now uses one prepared task for the saved schema's
+  instructions and response model, so reloading a reviewed schema keeps them
+  together.
+- The execution guide explains that a checkpoint submits one SQL statement
+  and can make multiple provider requests. The read-only connection example
+  disables both disk spill and automatic extension installation.
 
 ## Business-user installation
 
@@ -71,16 +64,5 @@ text table or document folder does not authorize paid processing by itself.
 See the [business-user getting-started guide](https://microsoft.github.io/openaivec/agent-skill/)
 for installation variants, readiness checks, and practical examples.
 
-## Assistant and maintainer details
-
-The release adds guided-conversation and measured-performance references,
-an in-memory bulk runner with separate pilot/full-run gates, deterministic
-checkpoint mapping, accepted-pilot reuse, ordered row restoration, and
-offline regression coverage. Committed chunks can be reused in the same
-process; cross-process checkpoints require separate authorization.
-Remote retries can still incur charges; the helper does not claim
-exactly-once delivery to the provider.
-
-The portable archives include the English guide, references, helper scripts,
-evaluation cases, release notes, and MIT license.
-This is an **Agent Skill release**, not a new Python-library release.
+The standalone Skill archives include the guides, reference material, helper
+scripts, evaluation cases, release notes, and MIT license.
