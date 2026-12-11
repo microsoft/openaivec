@@ -10,7 +10,9 @@ chunk sizes, and nonpositive sizes still select all unique inputs at the cache
 layer. In every mode the embedding layer may split that chunk further. These
 limits do not constrain generic `BatchCache` use. Splits retain input order,
 deduplication, and the existing concurrency bound; responses are ordered by
-their SDK `index` before caching.
+their SDK `index` before caching. Each request must return exactly one result
+per index from zero through the last input position. Missing, duplicate, or
+unexpected indices raise `ValueError`.
 
 Empty strings or a single input exceeding either token limit raise `ValueError`
 before sending any requests for the affected cache chunk. Text is never
@@ -19,7 +21,7 @@ silently truncated. Earlier chunks in a long operation may already have run.
 For a compatible provider with different limits, pass `limits=EmbeddingLimits(...)`
 to either core factory or constructor, pandas `.ai` / `.aio` `embeddings()` or
 `embeddings_with_cache()`, or Spark/DuckDB `embeddings_udf()`. All numeric limits
-must be positive. This option is not sent to the SDK as an API parameter.
+must be positive integers. This option is not sent to the SDK as an API parameter.
 
 ```python
 from openaivec import BatchEmbeddings, EmbeddingLimits

@@ -1,0 +1,307 @@
+[
+  {
+    "title": "Batching, caching, and Responses",
+    "contract": "Deduplication preserves first occurrence order. Successful results align to input positions, and malformed result counts or row IDs are rejected. Recovery completes owned work before waiting for another owner. Cache chunks and provider requests have separate bounds. Benchmark notebooks contain historical measurements.",
+    "sources": [
+      "README.md",
+      "docs/index.md",
+      "docs/api/main.md",
+      "docs/examples/aio.ipynb",
+      "docs/examples/batch_size.ipynb",
+      "docs/examples/benchmark.ipynb"
+    ],
+    "proofs": [
+      "OpenAIVec.Execution.unseenKeys_is_sublist",
+      "OpenAIVec.Execution.unseenKeys_unique",
+      "OpenAIVec.Execution.restoreOrder_alignment",
+      "OpenAIVec.Execution.cachePairs_rejects_length_mismatch",
+      "OpenAIVec.Execution.recovery_wait_without_owned",
+      "OpenAIVec.Execution.failed_owner_releases_key",
+      "OpenAIVec.Execution.fixed_chunk_size",
+      "OpenAIVec.Execution.nonpositive_selects_remaining",
+      "OpenAIVec.Execution.progress_requires_notebook",
+      "OpenAIVec.Execution.retention_applies_at_quiescence",
+      "OpenAIVec.Execution.responses_respect_estimate",
+      "OpenAIVec.Execution.exact_ids_reject_duplicates",
+      "OpenAIVec.Execution.exact_ids_reject_missing_or_unknown",
+      "OpenAIVec.Execution.parsed_result_follows_request_order",
+      "OpenAIVec.Execution.exact_ids_from_equal_length_and_set",
+      "OpenAIVec.Execution.persistent_close_preserves_rows"
+    ],
+    "evidence": [
+      "tests/_cache",
+      "tests/core/test_response_ids.py",
+      "tests/core/test_execution_conformance.py"
+    ]
+  },
+  {
+    "title": "Transport retries and embeddings",
+    "contract": "SDK retries and explicit transport retries have one owner per request. An explicit policy caps waits and transport attempts, and validation corrections have a separate bound. Embedding request packing preserves order and honors the configured per-input, per-request token, and item limits.",
+    "sources": [
+      "docs/api/retries.md",
+      "docs/api/embeddings.md"
+    ],
+    "proofs": [
+      "OpenAIVec.Execution.explicit_policy_has_single_owner",
+      "OpenAIVec.Execution.default_preserves_sdk_retry_settings",
+      "OpenAIVec.Execution.retry_wait_is_capped",
+      "OpenAIVec.Execution.retry_wait_strictly_before_deadline",
+      "OpenAIVec.Execution.response_http_attempt_bound",
+      "OpenAIVec.Execution.pack_preserves_order",
+      "OpenAIVec.Execution.embedding_requests_respect_limits",
+      "OpenAIVec.Execution.invalid_embedding_input_rejects_plan"
+    ],
+    "evidence": [
+      "tests/core/test_transport_retry.py",
+      "tests/core/test_validation_retry_options.py",
+      "tests/core/test_embedding_limits.py"
+    ]
+  },
+  {
+    "title": "Authentication, model changes, and Fabric",
+    "contract": "Explicit clients take precedence. Environment detection applies OpenAI and Azure precedence, and a failed configured Key Vault lookup is terminal. Fabric disallows stored Responses and previous response IDs. Materialized results can be reused under an identical configuration.",
+    "sources": [
+      "docs/authentication.md",
+      "docs/model-migration.md",
+      "docs/examples/fabric_spark.ipynb",
+      "docs/examples/fabric_environment.yml",
+      "docs/agent-skill/references/authentication.md",
+      "skills/openaivec-skill/references/authentication.md"
+    ],
+    "proofs": [
+      "OpenAIVec.Execution.explicit_auth_overrides_environment",
+      "OpenAIVec.Execution.openai_key_precedes_azure",
+      "OpenAIVec.Execution.azure_requires_endpoint",
+      "OpenAIVec.Execution.azure_key_precedes_entra",
+      "OpenAIVec.Execution.vault_failure_is_terminal",
+      "OpenAIVec.Execution.fabric_rejects_extra_body_storage",
+      "OpenAIVec.Execution.fabric_rejects_extra_body_previous_id",
+      "OpenAIVec.Integrations.Spark.worker_provider_switch_masks_inherited_credentials",
+      "OpenAIVec.Integrations.Spark.closes_only_resolved_partition_client",
+      "OpenAIVec.Workflow.reuse_iff_same_configuration",
+      "OpenAIVec.Workflow.changed_model_forbids_reuse"
+    ],
+    "evidence": [
+      "tests/test_fabric.py",
+      "tests/test_model_migration.py",
+      "tests/core/test_spark_concurrency_scope.py"
+    ]
+  },
+  {
+    "title": "Pandas row alignment and intelligent fill",
+    "contract": "Row-oriented outputs keep labels, count, and alignment. Filling leaves present values intact, including when labels repeat, and leaves missing rows unresolved when there is no prediction. Example budgets and held-out rows constrain the evaluation workflow.",
+    "sources": [
+      "docs/api/pandas_ext.md",
+      "docs/examples/pandas.ipynb",
+      "docs/examples/intelligent_fill.ipynb",
+      "docs/agent-skill/references/intelligent-fill.md",
+      "skills/openaivec-skill/references/intelligent-fill.md"
+    ],
+    "proofs": [
+      "OpenAIVec.Integrations.mapRows_preserves_labels",
+      "OpenAIVec.Integrations.mapRows_preserves_cardinality",
+      "OpenAIVec.Integrations.mapRows_at_position",
+      "OpenAIVec.Integrations.Pandas.fill_preserves_present_at_position",
+      "OpenAIVec.Integrations.Pandas.fill_no_predictions",
+      "OpenAIVec.Integrations.Pandas.fill_skips_known_row_with_duplicate_label",
+      "OpenAIVec.Integrations.Pandas.selected_examples_fit_all_budgets",
+      "OpenAIVec.Workflow.holdout_is_excluded"
+    ],
+    "evidence": [
+      "tests/pandas_ext",
+      "tests/core/test_integrations_conformance.py"
+    ]
+  },
+  {
+    "title": "DuckDB registration, sampling, and similarity",
+    "contract": "A nullable Arrow batch returns values to their original positions. Inference samples present rows up to its bound. Similarity ranks are per query position, with descending score order for ordered, non-null scores. The model also covers quoted identifiers and declared SQL struct fields.",
+    "sources": [
+      "docs/api/duckdb_ext.md",
+      "docs/examples/duckdb.ipynb",
+      "docs/agent-skill/references/duckdb-workflows.md",
+      "skills/openaivec-skill/references/duckdb-workflows.md"
+    ],
+    "proofs": [
+      "OpenAIVec.Integrations.DuckDB.packed_predictions_return_to_original_positions",
+      "OpenAIVec.Integrations.DuckDB.null_only_batch_stays_null",
+      "OpenAIVec.Integrations.DuckDB.schema_sample_is_bounded",
+      "OpenAIVec.Integrations.DuckDB.schema_sample_contains_only_present_values",
+      "OpenAIVec.Integrations.DuckDB.topK_descending",
+      "OpenAIVec.Integrations.DuckDB.topK_matches_limit_or_target_count",
+      "OpenAIVec.Integrations.DuckDB.duplicate_query_text_has_independent_ranks",
+      "OpenAIVec.Integrations.DuckDB.quoted_identifier_round_trip",
+      "OpenAIVec.Integrations.parse_runs_inference_only_for_complete_implicit_request",
+      "OpenAIVec.Integrations.mapped_struct_fields_preserve_order"
+    ],
+    "evidence": [
+      "tests/duckdb_ext",
+      "tests/core/test_integrations_conformance.py"
+    ]
+  },
+  {
+    "title": "Spark partition isolation",
+    "contract": "Each partition invocation has its own cache and concurrency bound. Structured results retain the declared Arrow columns when every result is missing. Captured client ownership governs cleanup.",
+    "sources": [
+      "docs/api/spark_ext.md",
+      "docs/examples/spark.ipynb"
+    ],
+    "proofs": [
+      "OpenAIVec.Integrations.Spark.invocation_limit_bounds_total",
+      "OpenAIVec.Integrations.Spark.another_invocation_does_not_observe_entry",
+      "OpenAIVec.Integrations.Spark.structured_arrow_fields_are_fixed",
+      "OpenAIVec.Integrations.Spark.absent_structured_response_has_null_fields",
+      "OpenAIVec.Integrations.Spark.closes_only_resolved_partition_client",
+      "OpenAIVec.Integrations.optional_spellings_map_identically",
+      "OpenAIVec.Integrations.Spark.packed_chunks_are_token_bounded"
+    ],
+    "evidence": [
+      "tests/core/test_spark_concurrency_scope.py",
+      "tests/test_spark.py",
+      "tests/test_util.py"
+    ]
+  },
+  {
+    "title": "Schema inference and structured extraction",
+    "contract": "Inference has bounded attempts and validation feedback. Generated fields follow identifier, bound, and option rules. Required fields remain present in accepted models even when they can hold NULL, and unknown fields are rejected.",
+    "sources": [
+      "docs/api/schema.md",
+      "docs/examples/prepared_task.ipynb",
+      "docs/examples/generate_faq.ipynb",
+      "docs/examples/survey_transformation.ipynb"
+    ],
+    "proofs": [
+      "OpenAIVec.SchemaTasks.configuration_field_reserved",
+      "OpenAIVec.SchemaTasks.newline_is_not_an_identifier",
+      "OpenAIVec.SchemaTasks.enum_limit_applies_before_deduplication",
+      "OpenAIVec.SchemaTasks.object_requires_unique_named_fields",
+      "OpenAIVec.SchemaTasks.reversed_numeric_bounds_rejected",
+      "OpenAIVec.SchemaTasks.bounded_feedback",
+      "OpenAIVec.SchemaTasks.attempt_budget",
+      "OpenAIVec.SchemaTasks.required_nullable_present",
+      "OpenAIVec.SchemaTasks.unknown_key_rejected"
+    ],
+    "evidence": [
+      "tests/_schema",
+      "tests/core/test_schema_routing.py",
+      "tests/test_task_catalog.py"
+    ]
+  },
+  {
+    "title": "Task factories and output schemas",
+    "contract": "The registry keys are unique and domain filters preserve their domain. Task output schemas enforce required and known fields, literal choices, array element shapes, and numeric bounds. The Python catalog is compared with the Lean model, including the exact translation and urgency choices.",
+    "sources": [
+      "docs/api/task.md",
+      "docs/examples/customer_analysis.ipynb",
+      "docs/api/tasks/customer_support/customer_sentiment.md",
+      "docs/api/tasks/customer_support/inquiry_classification.md",
+      "docs/api/tasks/customer_support/inquiry_summary.md",
+      "docs/api/tasks/customer_support/intent_analysis.md",
+      "docs/api/tasks/customer_support/response_suggestion.md",
+      "docs/api/tasks/customer_support/urgency_analysis.md",
+      "docs/api/tasks/nlp/dependency_parsing.md",
+      "docs/api/tasks/nlp/keyword_extraction.md",
+      "docs/api/tasks/nlp/morphological_analysis.md",
+      "docs/api/tasks/nlp/named_entity_recognition.md",
+      "docs/api/tasks/nlp/sentiment_analysis.md",
+      "docs/api/tasks/nlp/translation.md"
+    ],
+    "proofs": [
+      "OpenAIVec.SchemaTasks.registry_has_unique_task_keys",
+      "OpenAIVec.SchemaTasks.domain_filter_returns_only_its_tasks",
+      "OpenAIVec.SchemaTasks.translation_output_has_exact_requested_keys",
+      "OpenAIVec.SchemaTasks.translated_output_rejects_unrequested_key",
+      "OpenAIVec.SchemaTasks.required_key_present",
+      "OpenAIVec.SchemaTasks.exact_enum_membership",
+      "OpenAIVec.SchemaTasks.array_elements_validated",
+      "OpenAIVec.SchemaTasks.real_bounds_inclusive",
+      "OpenAIVec.SchemaTasks.configured_urgency_times_are_exact",
+      "OpenAIVec.SchemaTasks.urgency_preserves_custom_non_english_label",
+      "OpenAIVec.SchemaTasks.morphology_common_index",
+      "OpenAIVec.SchemaTasks.sentiment_common_index"
+    ],
+    "evidence": [
+      "tests/test_task_catalog.py"
+    ]
+  },
+  {
+    "title": "Multimodal input and few-shot prompts",
+    "contract": "The input type determines whether a document upload is planned. Stable local file checks guard media reads, and request uploads are scheduled for cleanup on success or failure. Prompt revisions preserve the required purpose and examples or leave the original prompt in place.",
+    "sources": [
+      "docs/examples/receipt_parsing.ipynb",
+      "docs/examples/fabric_duckdb.ipynb",
+      "docs/examples/prompt.ipynb"
+    ],
+    "proofs": [
+      "OpenAIVec.Execution.only_local_documents_upload",
+      "OpenAIVec.Execution.audio_files_and_urls_rejected",
+      "OpenAIVec.Execution.file_snapshot_rejects_changed_digest",
+      "OpenAIVec.Execution.request_upload_cleanup_on_either_outcome",
+      "OpenAIVec.Workflow.accepted_prompt_has_required_content",
+      "OpenAIVec.Workflow.absent_revision_keeps_original",
+      "OpenAIVec.Workflow.invalid_revision_retains_original"
+    ],
+    "evidence": [
+      "tests/test_prompt.py",
+      "tests/test_documentation_examples.py",
+      "tests/test_multimodal.py"
+    ]
+  },
+  {
+    "title": "Agent Skill approvals, checkpoints, and data output",
+    "contract": "The staged workflow requires approval before the pilot and full processing, and only a completed run has final output. Committed IDs are excluded from retries, including unresolved NULL results. Restoration keeps all source keys and positions, and write permission is bound to the operation and target. Ratios are undefined when their denominator is zero.",
+    "sources": [
+      "docs/agent-skill/references/business-scenarios.md",
+      "docs/agent-skill/references/data-shaping-and-crosstabs.md",
+      "docs/agent-skill/references/guided-experience.md",
+      "docs/agent-skill/references/performance-and-execution.md",
+      "docs/agent-skill/references/safe-data-io.md",
+      "skills/openaivec-skill/SKILL.md",
+      "skills/openaivec-skill/references/business-scenarios.md",
+      "skills/openaivec-skill/references/data-shaping-and-crosstabs.md",
+      "skills/openaivec-skill/references/guided-experience.md",
+      "skills/openaivec-skill/references/performance-and-execution.md",
+      "skills/openaivec-skill/references/safe-data-io.md"
+    ],
+    "proofs": [
+      "OpenAIVec.Workflow.pilot_requires_approval",
+      "OpenAIVec.Workflow.full_run_requires_approval",
+      "OpenAIVec.Workflow.nonempty_run_requires_pilot",
+      "OpenAIVec.Workflow.final_output_requires_completion",
+      "OpenAIVec.Workflow.pending_excludes_committed",
+      "OpenAIVec.Workflow.restore_preserves_keys_and_order",
+      "OpenAIVec.Workflow.restore_preserves_row_count",
+      "OpenAIVec.Workflow.null_row_has_no_result",
+      "OpenAIVec.Workflow.permission_only_for_same_operation_and_target",
+      "OpenAIVec.Workflow.create_does_not_allow_replace",
+      "OpenAIVec.Workflow.deletion_requires_scope_confirmation",
+      "OpenAIVec.Workflow.rate_is_absent_for_zero_denominator"
+    ],
+    "evidence": [
+      "tests/skills/test_bulk_runner.py",
+      "tests/skills/test_skill_package.py"
+    ]
+  },
+  {
+    "title": "Agent Skill setup, Excel support, and contributor guidance",
+    "contract": "Skill release selection admits stable tags and excludes drafts and prereleases. Excel download requires recorded approval and happens only if the extension is absent. The release and documentation workflows provide the separate package and site build checks.",
+    "sources": [
+      "docs/contributor-guide.md",
+      "docs/agent-skill/index.md",
+      "docs/agent-skill/references/excel-setup.md",
+      "skills/openaivec-skill/README.md",
+      "skills/openaivec-skill/GETTING_STARTED.md",
+      "skills/openaivec-skill/RELEASE_NOTES.md",
+      "skills/openaivec-skill/references/excel-setup.md"
+    ],
+    "proofs": [
+      "OpenAIVec.Workflow.stable_selection_rejects_previews",
+      "OpenAIVec.Workflow.excel_install_needs_consent",
+      "OpenAIVec.Workflow.installed_excel_needs_no_download"
+    ],
+    "evidence": [
+      "tests/skills/test_skill_package.py",
+      ".github/workflows/test.yml",
+      ".github/workflows/publish.yml"
+    ]
+  }
+]

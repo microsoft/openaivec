@@ -72,6 +72,12 @@ def test_each_partition_invocation_has_independent_concurrency_and_cache(monkeyp
             barrier.wait(timeout=5)
             outputs = [future.result(timeout=5) for future in futures]
         assert [[len(batch) for batch in output] for output in outputs] == [[3, 3], [3, 3]]
+        if mode == "structured":
+            for output in outputs:
+                for batch in output:
+                    assert batch.columns.tolist() == list(SchemaInferenceInput.model_fields)
+                    assert batch.index.tolist() == data.index.tolist()
+                    assert batch.isna().to_numpy().all()
         assert sorted(peaks.values()) == [2, 2]
         assert sorted(requests.values()) == [2, 2]
         assert total_peak == 4

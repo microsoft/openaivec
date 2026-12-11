@@ -737,7 +737,11 @@ def responses_udf(
                     multimodal=multimodal,
                 )
                 predictions = await batch_client.parse(part.tolist())
-                return pd.DataFrame(pd.Series(predictions, index=part.index, name=part.name).map(_safe_dump).tolist())
+                return pd.DataFrame(
+                    [_safe_dump(prediction) for prediction in predictions],
+                    index=part.index,
+                    columns=list(response_model.model_fields),
+                )
 
             async def cleanup() -> None:
                 try:
@@ -1171,8 +1175,8 @@ def split_to_chunks_udf(max_tokens: int, sep: list[str]) -> UserDefinedFunction:
 def count_tokens_udf() -> UserDefinedFunction:
     """Create a pandas‑UDF that counts tokens for every string cell.
 
-    The UDF uses *tiktoken* to approximate tokenisation and caches the
-    resulting ``Encoding`` object per executor.
+    Uses *tiktoken* with the ``o200k_base`` encoding. Non-string values,
+    including Spark SQL NULL inputs, produce zero.
 
     Returns:
         A pandas UDF producing an ``IntegerType`` column with token counts.

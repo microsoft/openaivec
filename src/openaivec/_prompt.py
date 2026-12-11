@@ -1,6 +1,6 @@
 """
 This module provides a builder for creating few‑shot prompts, which are
-used to train large language models (LLMs) by providing them with
+used to guide large language models (LLMs) at inference time with
 examples of input/output pairs. The builder allows for the
 construction of a prompt in a structured way, including setting the
 purpose, adding cautions, and providing examples.
@@ -189,7 +189,7 @@ _PROMPT: str = """
     </Instructions>
     <Example>
         <Input>{
-    "origin": {
+    "prompt": {
         "purpose": "some_purpose01",
         "cautions": [
             "some_caution01",

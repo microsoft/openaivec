@@ -2,9 +2,9 @@
 
 Transport retries have one owner. By default, `retry_policy=None` delegates
 them entirely to the supplied OpenAI SDK client. Its `max_retries`, timeout,
-authentication, transport, and ownership remain unchanged. There is no outer
-12-attempt retry loop. For example, an SDK client with `max_retries=2` makes at
-most three HTTP attempts for one request; `max_retries=0` makes one.
+authentication, transport, and ownership remain unchanged. For example, an SDK
+client with `max_retries=2` makes at most three HTTP attempts for one request.
+`max_retries=0` makes one.
 
 Use `RetryPolicy` to replace the SDK's transport retry settings for an operation:
 
@@ -38,8 +38,9 @@ transport. The caller remains responsible for closing that client.
 
 `max_attempts=3` counts the initial HTTP attempt. Use `max_attempts=1` for
 fail-fast transport behavior. Connection errors, timeouts, HTTP 408, 409, 429,
-and 5xx errors are retryable; a server `x-should-retry: false` header disables
-status retries. Other API errors propagate immediately.
+and status codes of 500 or higher are retryable. A server
+`x-should-retry: false` header disables status retries. Other API errors
+propagate immediately.
 
 Explicit policies use full-jitter exponential delays, starting with a ceiling
 of `min(initial_delay, max_delay)` and doubling up to `max_delay`. Both delay
@@ -60,12 +61,16 @@ only the exception type and attempt count, not prompts or keys.
 `max_elapsed=None` leaves the elapsed-time budget unset. A positive finite
 value measures monotonic elapsed seconds across requests and retry waits:
 
-- Responses: one batched request and all its validation corrections.
+- Text Responses: one planned API request and all its validation corrections.
+  Each API request from the same cache chunk has its own budget.
 - Schema inference: one inference call and all its validation corrections.
 - Embeddings: one cache batch, including token planning and provider-limit
-  subrequests. Splitting does not restart the budget.
-- Multimodal Responses: each individual Responses API request. File loading
-  and uploads are outside this budget.
+  subrequests, which share that budget. If the cache recovers from a recognized
+  provider size error by invoking the embedding mapper again with smaller chunks,
+  each invocation receives a new budget.
+- Multimodal Responses: one media item's Responses request and any validation
+  corrections. File loading, upload, and deletion use separate SDK calls and
+  are outside this budget.
 
 The deadline is not a limit for an entire `parse()` or `create()` operation,
 its cache queue time, or all Spark partitions. Schema-less parsing gives
@@ -84,10 +89,12 @@ async cancellation is propagated without retrying, and cache workers are drained
 Responses. Schema inference's `max_retries=8` counts total inference attempts.
 Neither is a transport retry count. With three HTTP attempts and three
 additional response corrections, at most twelve HTTP attempts can occur for
-that batch, unless its elapsed-time deadline is reached first.
+one planned Responses request and its corrections. Other requests from the
+same cache chunk have their own transport and validation budgets. The cache
+may also split and retry a chunk after a recognized request-size error.
 
-Schema-less pandas and Spark parsing forward the same policy to both inference
-and extraction. Set `max_validation_retries=0` and `max_retries=1` when no
+Schema-less pandas parsing and Spark and DuckDB `parse_udf()` forward the same
+policy to inference and extraction. Set `max_validation_retries=0` and `max_retries=1` when no
 validation correction is desired. Use `retry_policy=RetryPolicy(max_attempts=1)`
 or configure the SDK with `max_retries=0` to disable transport retries too.
 

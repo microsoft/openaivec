@@ -16,7 +16,12 @@ task = urgency_analysis(
 ```
 
 All three choice sets must be nonempty, and `response_times` must have exactly
-the same level keys as `urgency_levels`. With no custom choices, the original
-`UrgencyAnalysis` model and defaults remain unchanged.
+the same level keys as `urgency_levels`. Keys and response-time values must
+be non-blank strings. The prompt and response schema use the configured labels
+verbatim, including labels in languages other than English. Repeated
+response-time values produce one allowed value. The response schema validates
+each choice independently. The mapping from a level to its recommended response
+time is part of the prompt. With all three arguments omitted, the factory uses
+the default `UrgencyAnalysis` model.
 
 ::: openaivec.task.customer_support.urgency_analysis

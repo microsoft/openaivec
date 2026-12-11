@@ -252,11 +252,12 @@ schema = infer_schema(
     example_field_name="input_text",
     max_examples=50,
 )
+task = schema.task
 parse_udf(
     conn,
     "ai_parse",
-    instructions=schema.inference_prompt,
-    response_format=schema.model,
+    instructions=task.instructions,
+    response_format=task.response_format,
     batch_size=None,
     max_concurrency=8,
     reasoning={"effort": "none"},
@@ -264,7 +265,8 @@ parse_udf(
 ```
 
 Schema inference is a separate billable call. Show the inferred fields before
-the full extraction.
+the full extraction. Use the prepared task to derive the instructions and
+response model from the same specification when reloading a saved schema.
 
 ## Many PDFs, images, or documents
 

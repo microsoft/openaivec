@@ -209,6 +209,7 @@ def test_invalid_pilot_ids_do_not_call_udf(bulk_module, conn, batch, work_ids):
         ("CREATE TEMP TABLE staged(input_text VARCHAR)", "row_id"),
         ("CREATE TEMP TABLE staged(row_id BIGINT, input_text INTEGER)", "VARCHAR"),
         ("CREATE TEMP TABLE staged(row_id BIGINT, input_text VARCHAR, ai_result VARCHAR)", "ai_result"),
+        ('CREATE TEMP TABLE staged(row_id BIGINT, input_text VARCHAR, "AI_RESULT" VARCHAR)', "ai_result"),
         ("CREATE TEMP TABLE staged AS SELECT 1 AS row_id, 'a' AS input_text FROM range(2)", "unique"),
         ("CREATE TEMP TABLE staged AS SELECT NULL::BIGINT AS row_id, 'a' AS input_text", "non-NULL"),
     ],
@@ -303,3 +304,22 @@ def test_bulk_runner_with_real_public_responses_udf(
     assert rows[0][3] == rows[2][3]
     assert rows[3][3] is None
     assert all(isinstance(row[3]["summary"], str) for row in rows[:3])
+
+
+def test_rejects_run_namespace_collision_with_mixed_case(bulk_module, conn, batch):
+    stage(conn, ["a"])
+    conn.execute('CREATE TEMP TABLE "BuLK_ReSuLTS" AS SELECT 42 AS original')
+    with pytest.raises(ValueError, match="already exists"):
+        bulk_module.BulkRunner.of(conn, source_table="staged", udf_name="ai_process")
+    assert conn.sql("SELECT * FROM bulk_results").fetchall() == [(42,)]
+    assert conn.sql("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'bulk_work'").fetchone() == (0,)
+    assert not batch.batches
+
+
+def test_accepts_duckdb_case_insensitive_source_identifiers(bulk_module, conn, batch):
+    conn.execute('CREATE TEMP TABLE "Staged" ("Row_ID" BIGINT, "Input_Text" VARCHAR)')
+    conn.execute("INSERT INTO staged VALUES (1, 'a')")
+    runner = bulk_module.BulkRunner.of(conn, source_table="staged", udf_name="ai_process")
+    assert runner.plan.source_rows == 1
+    runner.pilot(approved=True)
+    assert runner.run(pilot_approved=True).fetchall() == [(1, "a", "done:a")]

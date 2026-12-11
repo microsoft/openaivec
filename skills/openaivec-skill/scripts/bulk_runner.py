@@ -102,7 +102,7 @@ class BulkRunner:
         source = _identifier(source_table)
         udf = _identifier(udf_name)
         _identifier(prefix)
-        if prefix == source_table:
+        if prefix.lower() == source_table.lower():
             raise ValueError("The run prefix must differ from the source table.")
         if isinstance(checkpoint_size, bool) or not isinstance(checkpoint_size, int) or checkpoint_size <= 0:
             raise ValueError("checkpoint_size must be a positive integer.")
@@ -112,16 +112,16 @@ class BulkRunner:
             conn.execute(
                 """
                 SELECT count(*) FROM duckdb_tables()
-                WHERE database_name = 'temp' AND schema_name = 'main' AND table_name = ? AND temporary
+                WHERE database_name = 'temp' AND schema_name = 'main' AND lower(table_name) = ? AND temporary
                 """,
-                [source_table],
+                [source_table.lower()],
             )
         )[0]
         if is_temporary != 1:
             raise ValueError("The source must be a materialized temporary table.")
         staged = f"temp.main.{source}"
         relation = conn.sql(f"SELECT * FROM {staged} LIMIT 0")
-        schema = dict(zip(relation.columns, relation.types))
+        schema = {name.lower(): sql_type for name, sql_type in zip(relation.columns, relation.types)}
         if "row_id" not in schema or "input_text" not in schema:
             raise ValueError("The source needs row_id and input_text columns.")
         if str(schema["input_text"]) != "VARCHAR":
@@ -136,9 +136,9 @@ class BulkRunner:
                 SELECT count(*) FROM (
                     SELECT table_name AS name FROM duckdb_tables()
                     UNION ALL SELECT view_name AS name FROM duckdb_views()
-                ) WHERE name IN (?, ?, ?)
+                ) WHERE lower(name) IN (?, ?, ?)
                 """,
-                names,
+                [name.lower() for name in names],
             )
         )[0]
         if existing:

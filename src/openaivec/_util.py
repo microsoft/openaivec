@@ -240,8 +240,9 @@ class TextChunker:
     def split(self, original: str, max_tokens: int, sep: list[str]) -> list[str]:
         """Token‑aware sentence segmentation.
 
-        The text is first split by the given separators, then greedily packed
-        into chunks whose token counts do not exceed ``max_tokens``.
+        The text is split at the literal separators. The segments and
+        separators are trimmed, and empty pieces are dropped. The remaining
+        pieces are greedily joined while the full chunk fits ``max_tokens``.
 
         Args:
             original (str): Original text to split.
@@ -255,26 +256,25 @@ class TextChunker:
             ValueError: If any individual split segment exceeds ``max_tokens``.
         """
         pattern = f"({'|'.join(re.escape(s) for s in sep)})"
-        sentences = re.split(pattern, original)
-        sentences = [s.strip() for s in sentences if s.strip()]
-        sentences = [(s, len(self.enc.encode(s))) for s in sentences]
-
         chunks = []
-        sentence = ""
-        token_count = 0
-        for s, n in sentences:
-            if n > max_tokens:
-                raise ValueError(f"Segment exceeds max_tokens ({n} > {max_tokens}): {s!r}")
-            if token_count + n > max_tokens:
-                if sentence:
-                    chunks.append(sentence)
-                sentence = ""
-                token_count = 0
+        chunk = ""
+        for part in re.split(pattern, original):
+            segment = part.strip()
+            if not segment:
+                continue
 
-            sentence += s
-            token_count += n
+            tokens = len(self.enc.encode(segment))
+            if tokens > max_tokens:
+                raise ValueError(f"Segment exceeds max_tokens ({tokens} > {max_tokens}): {segment!r}")
 
-        if sentence:
-            chunks.append(sentence)
+            combined = chunk + segment
+            if chunk and len(self.enc.encode(combined)) > max_tokens:
+                chunks.append(chunk)
+                chunk = segment
+            else:
+                chunk = combined
+
+        if chunk:
+            chunks.append(chunk)
 
         return chunks

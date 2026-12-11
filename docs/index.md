@@ -59,12 +59,10 @@ tickets, invoices, contracts, sales notes, and quality reports.
 
 ## 🎯 Key Features
 
-- **🚀 Vectorized Processing**: Handle thousands of records in minutes, not hours
+- **🚀 Vectorized Processing**: Apply a prompt to a batch of records
 - **⚡ Asynchronous Interface**: `.aio` accessor with `batch_size` and `max_concurrency` control
-- **📦 OpenAI Batch Friendly**: `BatchCache` groups prompts, dedupes inputs, and keeps outputs aligned for pandas and Spark
-- **💰 Cost Efficient**: Automatic deduplication significantly reduces API costs
+- **📦 Request Batching**: Batch caches group and deduplicate inputs while keeping outputs aligned
 - **🔗 Seamless Integration**: Works within existing pandas/Spark workflows
-- **📈 Enterprise Scale**: From 100s to millions of records
 - **🤖 Advanced NLP**: Pre-built tasks for sentiment analysis, translation, NER, and more
 
 ## Links
@@ -93,6 +91,8 @@ Detailed documentation for all components:
 🔗 **[pandas_ext](api/pandas_ext.md)** - Pandas Series and DataFrame extensions  
 🔗 **[spark_ext](api/spark_ext.md)** - Apache Spark UDF builders  
 🔗 **[task](api/task.md)** - Pre-built task modules for NLP and customer support
+
+[Contract verification](verification.md) links the API and examples to Lean proofs and runtime checks.
 
 ## Quick Start
 
@@ -229,7 +229,7 @@ async def analyze_feedback():
     sentiments = await df["customer_feedback"].aio.responses(
         "Classify sentiment as positive, negative, or neutral",
         reasoning={"effort": "none"},
-        batch_size=64,         # Group 64 requests per API call
+        batch_size=64,         # Up to 64 inputs per cache chunk
         max_concurrency=16     # Allow 16 concurrent requests
     )
     
@@ -250,7 +250,7 @@ results = asyncio.run(analyze_feedback())
 **`batch_size`** (default: adaptive auto-tuning):
 - Leave unset (`None`) to let `BatchCache` pick an efficient size (targets 30–60 seconds per batch)
 - Set a positive integer for deterministic batch sizes when coordinating with rate limits
-- Use `0` or a negative value only when everything fits in a single request
+- Use `0` or a negative value for a single cache chunk. Request planning can still split it into several API requests.
 - Typical ranges: 32–128 for responses, 64–256 for embeddings when you need fixed sizes
 - Adaptive sizing starts at 10 but can shrink to 1 for slow batches. It weights recent batch durations by item count; tiny final batches alone cannot justify increasing a large batch size.
 - If OpenAI rejects a request for a recognized context/request-size limit, the cache splits that chunk in order (up to 16 split levels) and reduces the next automatic batch size. A single oversized item still raises the original error; authentication, rate-limit and validation errors are not split or retried by the cache.

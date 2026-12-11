@@ -91,7 +91,7 @@ Materialize an immutable `staged` temporary table with:
 - VARCHAR `input_text`, containing only the approved semantic input;
 - source identifiers, file lineage, raw fields, and any user-required columns.
 
-Do not use `ai_result` for a source column; it is the helper's output column.
+Reserve `ai_result` for the helper's output column, including case variants.
 Generated row IDs preserve staged order within this run, not a durable
 business identity. Preserve the original key alongside them.
 
@@ -153,7 +153,7 @@ processed = runner.run(pilot_approved=True)
 The helper skips already materialized work IDs, including accepted pilot
 results and NULL results. It submits each pending checkpoint as a vectorized
 SQL statement, restores every source row, and returns the validated result
-ordered by `row_id`. The loop is over checkpoints, never individual requests.
+ordered by `row_id`. The loop submits one SQL statement per checkpoint. The UDF may make several provider requests for a checkpoint.
 
 Start with a 2,048-input checkpoint. After the pilot, use measured throughput
 to choose a checkpoint expected to finish in roughly 60-120 seconds, keeping

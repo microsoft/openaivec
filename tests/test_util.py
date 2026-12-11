@@ -28,6 +28,16 @@ def test_split_raises_when_single_segment_exceeds_max_tokens():
         chunker.split("alphabet", max_tokens=3, sep=[" "])
 
 
+def test_split_counts_tokens_in_the_combined_chunk():
+    encoding = tiktoken.get_encoding("o200k_base")
+    chunker = TextChunker(enc=encoding)
+
+    chunks = chunker.split("hello son", max_tokens=2, sep=[" "])
+
+    assert chunks == ["hello", "son"]
+    assert all(len(encoding.encode(chunk)) <= 2 for chunk in chunks)
+
+
 class TestTextChunker:
     @pytest.fixture(autouse=True)
     def setup_and_teardown(self):

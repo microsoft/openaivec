@@ -68,6 +68,7 @@ nav:
   - PyPI: https://pypi.org/project/openaivec/
   - GitHub: https://github.com/microsoft/openaivec
   - Contributor Guidelines: contributor-guide.md
+  - Contract Verification: verification.md
   - Examples:
       - Getting Started: examples/pandas.ipynb
       - PreparedTask Guide: examples/prepared_task.ipynb
@@ -150,6 +151,9 @@ extra:
       link: https://pypi.org/project/openaivec/
     - icon: fontawesome/brands/discord
       link: https://discord.gg/hXCS9J6Qek
+
+hooks:
+  - formal/render_docs.py
 
 plugins:
   - search:

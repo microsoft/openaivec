@@ -569,3 +569,24 @@ def test_infer_schema_retries_malformed_object_before_returning_task():
     assert parse.call_count == 2
     assert "at least one field" in parse.call_args_list[1].kwargs["instructions"]
     assert "category: string (required)" in result.task.instructions
+
+
+def test_inference_prompt_uses_the_same_exact_enum_choices_as_the_model():
+    output = _minimal_schema_output()
+    output.object_spec = ObjectSpec(
+        name="Root",
+        fields=[
+            FieldSpec(
+                name="state",
+                type="enum",
+                description="State label",
+                enum_spec=EnumSpec(name="State", values=["ok", "OK", "ok"]),
+            )
+        ],
+    )
+
+    result = _validated_schema(output)
+    task = result.task
+
+    assert "allowed values: ['ok', 'OK']" in task.instructions
+    assert task.response_format.model_json_schema()["$defs"]["State"]["enum"] == ["ok", "OK"]

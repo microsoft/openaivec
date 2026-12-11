@@ -1,0 +1,12 @@
+name = "openaivec-spec"
+version = "0.1.0"
+defaultTargets = ["OpenAIVec", "Verify"]
+
+[[lean_lib]]
+name = "OpenAIVec"
+globs = ["OpenAIVec.+"]
+leanOptions = { warningAsError = true }
+
+[[lean_lib]]
+name = "Verify"
+leanOptions = { warningAsError = true }

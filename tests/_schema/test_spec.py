@@ -629,3 +629,22 @@ def test_numeric_boolean_constraints_enforced_in_schema_and_validation():
 def test_invalid_structures_and_constraints_fail_before_model_creation(spec):
     with pytest.raises(ValueError):
         _build_model(spec)
+
+
+def test_generated_model_rejects_reserved_configuration_field():
+    spec = ObjectSpec(name="Root", fields=[FieldSpec(name="model_config", type="string", description="")])
+
+    with pytest.raises(ValueError, match="model_config"):
+        _build_model(spec)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        FieldSpec(name="title\n", type="string", description=""),
+        FieldSpec(name="a", type="enum", description="", enum_spec=EnumSpec(name="Status\n", values=["ok"])),
+    ],
+)
+def test_generated_schema_requires_whole_identifier_to_match(field: FieldSpec):
+    with pytest.raises(ValueError):
+        _build_model(ObjectSpec(name="Root", fields=[field]))

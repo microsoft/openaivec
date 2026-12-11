@@ -155,6 +155,57 @@ def test_sync_baseexception_releases_rescued_waiter():
     assert proxy._inflight == {}
 
 
+def test_sync_waiters_with_different_key_order_recover_without_a_cycle():
+    cache = BatchCache[str, str](show_progress=False)
+
+    class ObservedEvent(Event):
+        def __init__(self, wait_count: int = 1):
+            super().__init__()
+            self.wait_count = wait_count
+            self.waiting = Event()
+
+        def wait(self, timeout=None):
+            with cache._lock:
+                self.wait_count -= 1
+                if self.wait_count == 0:
+                    self.waiting.set()
+            return super().wait(timeout)
+
+    first, second, gate = ObservedEvent(), ObservedEvent(), ObservedEvent(2)
+    cache._inflight.update(first=first, second=second, gate=gate)
+    first_order = ["first", "gate", "second"]
+    second_order = ["second", "gate", "first"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first_result = pool.submit(cache.map, first_order, lambda items: items)
+        second_result = pool.submit(cache.map, second_order, lambda items: items)
+        try:
+            assert first.waiting.wait(2)
+            assert second.waiting.wait(2)
+            with cache._lock:
+                del cache._inflight["first"]
+                first.set()
+                del cache._inflight["second"]
+                second.set()
+            assert gate.waiting.wait(2)
+            with cache._lock:
+                cache.cache["gate"] = "gate"
+                del cache._inflight["gate"]
+                gate.set()
+            assert first_result.result(timeout=2) == first_order
+            assert second_result.result(timeout=2) == second_order
+            assert cache._inflight == {}
+        finally:
+            with cache._lock:
+                # Unblock executor shutdown even if a regression forms a cycle.
+                cache.cache["first"] = "first"
+                cache.cache["second"] = "second"
+                cache.cache["gate"] = "gate"
+                for event in cache._inflight.values():
+                    event.set()
+                for event in (first, second, gate):
+                    event.set()
+
+
 def test_sync_size_error_splits_preserving_duplicates_and_order():
     proxy = BatchCache[int, int](batch_size=None)
     calls = []

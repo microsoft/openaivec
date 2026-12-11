@@ -576,6 +576,7 @@ class AsyncOpenAIVecDataFrameAccessor:
 
         Note:
             This is an asynchronous method and must be awaited.
+            An absent prediction or a null ``output`` leaves that cell missing.
             If the target column has no missing values, the original DataFrame
             is returned unchanged.
         """
@@ -588,7 +589,7 @@ class AsyncOpenAIVecDataFrameAccessor:
 
         task: PreparedTask = _pkg.fillna(self._obj, target_column_name, max_examples)
 
-        filled_values: list[FillNaResponse] = await missing_rows.aio.task(
+        filled_values: list[FillNaResponse | None] = await missing_rows.aio.task(
             task=task,
             batch_size=batch_size,
             max_concurrency=max_concurrency,
@@ -598,7 +599,7 @@ class AsyncOpenAIVecDataFrameAccessor:
         df = self._obj.copy()
         column_position = df.columns.get_loc(target_column_name)
         for position, result in zip(missing_positions, filled_values):
-            if result.output is not None:
+            if result is not None and result.output is not None:
                 df.iat[position, column_position] = result.output
 
         return df

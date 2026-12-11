@@ -124,7 +124,8 @@ def _build_instructions(
             "customer tier, reasoning, and SLA compliance."
         ),
         same_language_policy(),
-        english_categorical_policy(["urgency_level", "response_time", "business_impact", "customer_tier"]),
+        "Use the configured labels exactly for urgency_level, response_time, and customer_tier.",
+        english_categorical_policy(["business_impact"]),
     )
 
 
