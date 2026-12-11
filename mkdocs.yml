@@ -152,6 +152,9 @@ extra:
     - icon: fontawesome/brands/discord
       link: https://discord.gg/hXCS9J6Qek
 
+hooks:
+  - formal/render_docs.py
+
 plugins:
   - search:
       separator: '[\s\-,:!=\[\]()"/]+|(?!\b)(?=[A-Z][a-z])|\.(?!\d)|&[lg]t;'

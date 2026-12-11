@@ -101,6 +101,13 @@ def _render(report: Path) -> str:
     return "\n".join(lines)
 
 
+
+def on_page_context(context, *, page, **_kwargs):
+    """Point the generated page's source actions to its tracked inventory."""
+    if page.file.src_uri == OUTPUT.name:
+        page.edit_url = f"{REPOSITORY.replace('/blob/', '/edit/')}/formal/coverage.json"
+    return context
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("theorems", type=Path, help="JSON theorem inventory emitted by Verify.lean")
