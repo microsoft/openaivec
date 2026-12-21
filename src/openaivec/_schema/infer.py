@@ -64,6 +64,7 @@ from openai.types.responses import ParsedResponse
 from pydantic import BaseModel, Field, ValidationError
 
 from openaivec._model import PreparedTask
+from openaivec._payload import _request_options
 from openaivec._retry import RetryPolicy, call_with_retry, call_with_retry_async, retry_deadline
 from openaivec._schema.spec import _MAX_ENUM_VALUES, _MIN_ENUM_VALUES, ObjectSpec, _build_model, _enum_values
 
@@ -365,6 +366,7 @@ class SchemaInferer:
         if max_retries < 1:
             raise ValueError("max_retries must be >= 1")
 
+        kwargs = _request_options(kwargs, responses=True)
         last_err: ValueError | None = None
         previous_errors: list[str] = []
         input_json = data.model_dump_json()
@@ -434,6 +436,7 @@ class AsyncSchemaInferer:
         """
         if max_retries < 1:
             raise ValueError("max_retries must be >= 1")
+        kwargs = _request_options(kwargs, responses=True)
         last_err: ValueError | None = None
         previous_errors: list[str] = []
         input_json = data.model_dump_json()

@@ -158,5 +158,106 @@
       "owners-opposite",
       "owners-stale"
     ]
+  },
+  {
+    "id": "PLAN",
+    "issue": 286,
+    "proofs": [
+      "OpenAIVec.Payload.protected_preserved",
+      "OpenAIVec.Payload.extension_preserved"
+    ],
+    "implementation": [
+      "src/openaivec/_responses.py",
+      "src/openaivec/_embeddings.py",
+      "src/openaivec/_schema/infer.py",
+      "src/openaivec/_payload.py"
+    ],
+    "test": "tests/core/test_payload.py::test_payload_against_lean",
+    "cases": [
+      "embed-input",
+      "embed-model",
+      "embed-provider",
+      "respond-input",
+      "respond-model",
+      "respond-instructions",
+      "respond-text",
+      "respond-format",
+      "respond-cap",
+      "respond-provider"
+    ]
+  },
+  {
+    "id": "ALIGN",
+    "issue": 286,
+    "proofs": [
+      "OpenAIVec.Alignment.key_and_value_at",
+      "OpenAIVec.Alignment.rejected_chunk_preserves_earlier",
+      "OpenAIVec.Alignment.accepted_keys"
+    ],
+    "implementation": [
+      "src/openaivec/_responses.py",
+      "src/openaivec/_embeddings.py",
+      "src/openaivec/_cache/proxy.py"
+    ],
+    "test": "tests/core/test_alignment.py::test_alignment_against_lean",
+    "cases": [
+      "align-permuted",
+      "align-absent",
+      "align-duplicate",
+      "align-missing",
+      "align-unknown"
+    ]
+  },
+  {
+    "id": "RETRY",
+    "issue": 287,
+    "proofs": [
+      "OpenAIVec.RetryBudget.attempt_bound",
+      "OpenAIVec.RetryBudget.starts_before_deadline",
+      "OpenAIVec.RetryBudget.terminal_stops",
+      "OpenAIVec.RetryBudget.elapsed_accounting"
+    ],
+    "implementation": [
+      "src/openaivec/_responses.py",
+      "src/openaivec/_retry.py"
+    ],
+    "test": "tests/core/test_retry_budget.py::test_retry_budget_against_lean",
+    "cases": [
+      "retry-tight",
+      "retry-exhausted",
+      "retry-invalid",
+      "retry-terminal",
+      "retry-cancel",
+      "retry-deadline",
+      "retry-late",
+      "retry-cap",
+      "retry-no-deadline"
+    ]
+  },
+  {
+    "id": "UPLOADS",
+    "issue": 287,
+    "proofs": [
+      "OpenAIVec.Uploads.issued_file_gets_one_delete",
+      "OpenAIVec.Uploads.cleanup_failure_is_terminal",
+      "OpenAIVec.Uploads.only_prediction_size_may_split"
+    ],
+    "implementation": [
+      "src/openaivec/_responses.py",
+      "src/openaivec/_multimodal.py",
+      "src/openaivec/_cache/proxy.py"
+    ],
+    "test": "tests/core/test_upload_traces.py::test_uploads_against_lean",
+    "cases": [
+      "upload-ok",
+      "upload-failed",
+      "upload-prediction",
+      "upload-correction",
+      "upload-validation",
+      "upload-delete",
+      "upload-both",
+      "upload-cancel",
+      "upload-cancel-delete"
+    ]
   }
 ]

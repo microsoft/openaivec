@@ -1,6 +1,7 @@
 import asyncio
 import threading
-from collections.abc import Awaitable, Callable, Hashable
+from collections.abc import Awaitable, Callable, Generator, Hashable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar, cast
 
@@ -21,8 +22,26 @@ _SIZE_ERROR_CODES = frozenset(
 )
 
 
+@contextmanager
+def _non_batch_request(*, cleanup: bool = False) -> Generator[None, None, None]:
+    """Keep the original SDK exception while identifying failures that bisection cannot repair."""
+    try:
+        yield
+    except Exception as error:
+        setattr(error, "_openaivec_non_batch", True)
+        if cleanup:
+            setattr(error, "_openaivec_cleanup_failure", True)
+        raise
+
+
+def _is_cleanup_failure(error: BaseException) -> bool:
+    if getattr(error, "_openaivec_cleanup_failure", False):
+        return True
+    return isinstance(error, BaseExceptionGroup) and any(_is_cleanup_failure(e) for e in error.exceptions)
+
+
 def _is_request_size_error(error: Exception) -> bool:
-    if not isinstance(error, APIStatusError):
+    if not isinstance(error, APIStatusError) or getattr(error, "_openaivec_non_batch", False):
         return False
     if error.status_code == 413:
         return True
@@ -800,14 +819,23 @@ class AsyncBatchCache(BatchCacheBase[S, T], Generic[S, T]):
         tasks.extend(asyncio.create_task(consumer()) for _ in range(self.max_concurrency))
         try:
             await asyncio.gather(*tasks)
-        finally:
+        except BaseException as primary:
             for task in tasks:
                 if not task.done():
                     task.cancel()
-            try:
-                await asyncio.gather(*tasks, return_exceptions=True)
-            finally:
-                self._close_progress_bar(progress_bar)
+            # A cancelled sibling may fail to release a remote resource. Surface
+            # that failure alongside the original error after draining workers.
+            outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+            cleanup = [e for e in outcomes if isinstance(e, Exception) and e is not primary and _is_cleanup_failure(e)]
+            if cleanup:
+                if isinstance(primary, asyncio.CancelledError):
+                    if len(cleanup) == 1:
+                        raise cleanup[0] from primary
+                    raise ExceptionGroup("Batch cleanup failed", cleanup) from primary
+                raise BaseExceptionGroup("Batch processing and cleanup failed", [primary, *cleanup])
+            raise
+        finally:
+            self._close_progress_bar(progress_bar)
 
     async def __process_single_batch(
         self, owned: dict[S, asyncio.Event], map_func: Callable[[list[S]], Awaitable[list[T]]], progress_bar

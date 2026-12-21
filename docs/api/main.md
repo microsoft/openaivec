@@ -42,9 +42,10 @@ A positive `batch_size` sets the maximum number of keys in a cache chunk.
 `batch_size=None` lets the timing-based suggester adapt the size, targeting 30 to
 60 seconds per measured batch. A nonpositive setting groups all remaining owned
 keys in one cache chunk. Endpoint request limits and size-error recovery can split
-any of these chunks. For HTTP 413 or recognized OpenAI context and request-size
-errors, the cache bisects the chunk, preserves order, and lowers the next adaptive
-size. It allows up to 16 split levels, propagates an irreducible size error, and
+any of these chunks. For prediction failures with HTTP 413 or a recognized
+context or request-size error, the cache bisects the chunk, preserves order,
+and lowers the next adaptive size. Upload and deletion failures propagate without
+splitting. It allows up to 16 split levels, propagates an irreducible size error, and
 leaves other errors to their owning layer. An async cache instance limits mapper
 calls across overlapping operations using its shared `max_concurrency`.
 
@@ -80,6 +81,15 @@ All core functionality is accessible through the main package imports:
 
 ::: openaivec.AsyncBatchResponses
 
+### Provider options
+
+Use `extra_body` for provider-specific extensions. Both Embeddings and Responses
+reject `input` or `model` in that mapping, even when a value matches the request.
+Responses also reserves `instructions`, `text`, `text_format` and `max_output_tokens`.
+Pass `max_output_tokens` directly so the planner can count it. Pass options such
+as `text={"verbosity": "low"}` directly to preserve the generated format.
+Schema inference applies the same Responses checks.
+
 ### Responses request budgets
 
 Text Responses requests are planned against a conservative **128,000-token**
@@ -94,6 +104,9 @@ before any requests for that cache chunk are sent. Results preserve IDs, order,
 and cache deduplication across request splits. Parsed results must include each
 request ID exactly once. Invalid IDs enter the validation correction path, and
 an absent parsed result produces a cacheable `None` for each affected input.
+The cache publishes a chunk after all its subrequests succeed. If one returns
+invalid IDs and exhausts its corrections, earlier completed cache chunks remain
+available. Successful subrequests in the failing chunk can run again.
 
 Check the actual **context window and output requirements** of your model or
 Azure deployment. The default is not model metadata and token counts are

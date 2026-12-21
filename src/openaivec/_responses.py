@@ -13,7 +13,7 @@ from openai.types.responses.response_input_param import ResponseInputParam
 from pydantic import BaseModel, ValidationError
 
 from openaivec._cache import AsyncBatchCache, BatchCache
-from openaivec._cache.proxy import DEFAULT_MANAGED_CACHE_SIZE
+from openaivec._cache.proxy import DEFAULT_MANAGED_CACHE_SIZE, _is_cleanup_failure
 from openaivec._log import observe
 from openaivec._model import PreparedTask, ResponseFormat
 from openaivec._multimodal import (
@@ -23,6 +23,7 @@ from openaivec._multimodal import (
     local_file_cache_key,
     read_local_file_for_cache_key,
 )
+from openaivec._payload import _for_call
 from openaivec._retry import RetryPolicy, call_with_retry, call_with_retry_async, retry_deadline
 
 __all__ = [
@@ -701,8 +702,9 @@ class BatchResponses(Generic[ResponseFormat]):
             list[ResponseFormat | None]: Assistant responses aligned to ``inputs``.
                 An absent parsed result is returned as ``None`` and cached.
         """
+        bound = _for_call(self, responses=True)
         keys = [_cache_key_for_input(value, multimodal=self.multimodal) for value in inputs]
-        results = self.cache.map(keys, self._predict_chunk)
+        results = self.cache.map(keys, bound._predict_chunk)
         if self.multimodal:
             _ensure_files_unchanged(keys)
         return results
@@ -1076,6 +1078,8 @@ class AsyncBatchResponses(Generic[ResponseFormat]):
                         cancelled = True
             errors = [outcome for outcome in media_results if isinstance(outcome, Exception)]
             if len(errors) > 1:
+                if any(_is_cleanup_failure(error) for error in errors):
+                    raise ExceptionGroup("Multimodal processing and cleanup failed", errors)
                 raise RuntimeError(
                     f"Multimodal requests failed: {'; '.join(str(error) for error in errors)}"
                 ) from errors[0]
@@ -1117,8 +1121,9 @@ class AsyncBatchResponses(Generic[ResponseFormat]):
             list[ResponseFormat | None]: Assistant responses aligned to ``inputs``.
                 An absent parsed result is returned as ``None`` and cached.
         """
+        bound = _for_call(self, responses=True)
         keys = [_cache_key_for_input(value, multimodal=self.multimodal) for value in inputs]
-        results = await self.cache.map(keys, self._predict_chunk)
+        results = await self.cache.map(keys, bound._predict_chunk)
         if self.multimodal:
             _ensure_files_unchanged(keys)
         return results
