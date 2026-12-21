@@ -31,8 +31,28 @@ def checkTheorem (moduleName name : Name) (statement : Term) : CommandElabM Name
 
 open OpenAIVec.Execution
 
+/-- Test the auditor against declarations that must not satisfy a requirement. -/
+private def negativeControls : CommandElabM Unit := do
+  let reject := fun (owner name : Name) (t : Term) (reason : String) => do
+    let failure ← try
+      discard <| checkTheorem owner name t
+      pure ""
+    catch e =>
+      e.toMessageData.toString
+    unless failure.startsWith reason do
+      throwError "Unexpected audit result for {name}. Expected {reason}, got {failure}"
+  let owner := `OpenAIVec.Execution
+  let target := `OpenAIVec.Execution.failed_owner_releases_key
+  let statement ← `(∀ token : Nat, releasedOwner (some token) token = none)
+  reject owner target (← `(True)) "Unexpected type for required theorem"
+  reject owner `OpenAIVec.Execution.releasedOwner (← `(Option Nat → Nat → Option Nat))
+    "Required declaration"
+  reject `OpenAIVec.Other target statement "Required theorem"
+  reject owner `OpenAIVec.Execution.nonexistentRequirement statement "Missing required theorem"
+
 /-- Pin the execution contracts independently of the source-to-proof inventory. -/
 def check : CommandElabM (Array Name) := do
+  negativeControls
   let pin := checkTheorem `OpenAIVec.Execution
   return #[
     ← pin `OpenAIVec.Execution.failed_owner_releases_key

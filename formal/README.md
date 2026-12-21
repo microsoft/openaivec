@@ -21,9 +21,9 @@ export OPENAIVEC_TASK_CONFORMANCE="$PWD/formal/.lake/tasks.json"
 export OPENAIVEC_CONTRACT_CASES="$PWD/formal/.lake/cases.json"
 (
   cd formal
-  lake build OpenAIVec Required
+  lake build OpenAIVec Verify
   lake env lean -DwarningAsError=true Verify.lean
-  lake env leanchecker -v OpenAIVec
+  lake env leanchecker --fresh -v Verify
 )
 uv run --frozen python -m formal.check_contracts
 python3 formal/render_docs.py "$OPENAIVEC_THEOREM_REPORT" --evidence formal/.lake/verified-contracts.json
@@ -37,6 +37,11 @@ implementation comparison to its issue, checked statements, source, pytest node
 and expected case IDs. The docs job rejects skipped tests and missing cases.
 It publishes the outcomes and revision in the `verified-contracts` artifact.
 The regular pytest suite skips generated comparisons when fixtures are absent.
+
+The replay target is `Verify`, which imports every model module. The `--fresh`
+mode checks it and its transitive imports from an empty kernel environment.
+This also avoids the intermittent native process crash observed on macOS
+when replaying each module against separately loaded imports.
 
 [`Verify.lean`](Verify.lean) requires every model module to be imported and
 rejects warnings, additional axioms, and theorems depending on axioms outside

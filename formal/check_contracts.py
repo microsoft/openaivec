@@ -57,16 +57,24 @@ def main():
     fixtures = _read("OPENAIVEC_CONTRACT_CASES")
     _validate(entries, _read("OPENAIVEC_THEOREM_REPORT"), fixtures)
     execution = _read("OPENAIVEC_EXECUTION_CONFORMANCE")
+    integrations = _read("OPENAIVEC_INTEGRATIONS_CONFORMANCE")
     if (
         not execution["retryStatuses"]
         or not execution["embeddingPacking"]
+        or not integrations["pandas"]["values"]
+        or not integrations["duckdb"]["inputs"]
+        or not integrations["chunks"]["expected"]
         or not _read("OPENAIVEC_TASK_CONFORMANCE")["tasks"]
     ):
-        raise ValueError("Empty execution or task comparisons")
+        raise ValueError("Empty execution, integration or task comparisons")
     results = _Results()
     nodes = [
-        "tests/core/test_execution_conformance.py",
-        "tests/core/test_integrations_conformance.py",
+        "tests/core/test_execution_conformance.py::test_retry_classification_agrees_with_lean",
+        "tests/core/test_execution_conformance.py::test_embedding_packing_agrees_with_lean",
+        "tests/core/test_integrations_conformance.py::test_pandas_fillna_matches_lean_positions[False]",
+        "tests/core/test_integrations_conformance.py::test_pandas_fillna_matches_lean_positions[True]",
+        "tests/core/test_integrations_conformance.py::test_duckdb_response_matches_lean_null_layout",
+        "tests/core/test_integrations_conformance.py::test_text_chunking_matches_lean_token_limit",
         "tests/core/test_contract_evidence.py",
         "tests/test_documentation_examples.py",
         "tests/test_task_catalog.py::test_lean_task_schema_conformance",
@@ -77,6 +85,9 @@ def main():
         raise SystemExit(status)
     if results.skipped:
         raise ValueError(f"Skipped or expected-failure tests in verification job: {sorted(results.skipped)}")
+    missing = {node for node in nodes if "::" in node} - results.passed
+    if missing:
+        raise ValueError(f"Missing required comparison tests: {sorted(missing)}")
     _require_passes(entries, results.passed, results.observed)
     target = Path(os.environ["OPENAIVEC_CONTRACT_CASES"]).with_name("verified-contracts.json")
     target.write_text(
