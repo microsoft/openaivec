@@ -66,6 +66,33 @@ def test_inferred_schema_preserves_enum_and_required_nullable_bounds(monkeypatch
             _run_worker(monkeypatch, task, invalid)
 
 
+def test_local_model_omits_unrelated_driver_locals(monkeypatch):
+    unrelated = Lock()
+    sentinel = "unrelated driver value"
+
+    class Inner(BaseModel):
+        label: str = Field(alias="name")
+
+        @field_validator("label")
+        @classmethod
+        def clean(cls, value):
+            return value.strip()
+
+    class Outer(BaseModel):
+        item: Inner
+
+    initial = [(model.__pydantic_parent_namespace__, model.__pydantic_validator__) for model in (Outer, Inner)]
+    task = PreparedTask("extract", Outer)
+    output = _run_worker(monkeypatch, task, {"item": {"name": " ok "}})
+    assert output.to_dict("records") == [{"item": {"label": "ok"}}]
+    data = CloudPickleSerializer().dumps(spark_ext.task_udf(task, model_name="test"))
+    assert sentinel.encode() not in data
+    for model, (namespace, validator) in zip((Outer, Inner), initial):
+        assert model.__pydantic_parent_namespace__ is namespace
+        assert model.__pydantic_validator__ is validator
+    assert not unrelated.locked()
+
+
 def test_unserializable_validator_fails_at_registration(monkeypatch):
     lock = Lock()
 

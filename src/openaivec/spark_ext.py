@@ -135,6 +135,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
+from io import BytesIO
 from pickle import PicklingError
 from types import UnionType
 from typing import Annotated, TypeVar, Union, cast, get_args, get_origin
@@ -577,6 +578,40 @@ def _python_type_to_spark(python_type):
         raise ValueError(f"Unsupported type: {python_type}")
 
 
+class _ModelPickler(cloudpickle.CloudPickler):
+    """Copy local models without capturing the driver's defining scope."""
+
+    def reducer_override(self, obj):
+        reduction = super().reducer_override(obj)
+        if reduction is NotImplemented or not isinstance(obj, type) or not issubclass(obj, BaseModel):
+            return reduction
+        # Spark cloudpickle sends these classes by value. Pydantic keeps the
+        # defining frame for forward references, long after types are resolved.
+        # Keep validators and their actual closures, including nested classes.
+        match reduction:
+            case (factory, (meta, name, bases, kwargs, _, extra), (dict() as state, slots), *rest) if (
+                getattr(factory, "__name__", None) == "_make_skeleton_class"
+            ):
+                # Suppress cloudpickle's class tracker so loading a local copy
+                # cannot update an existing driver class in the same process.
+                detached = (meta, name, bases, kwargs, None, extra)
+                state = {**state, "__pydantic_parent_namespace__": None}
+                return (factory, detached, (state, slots), *rest)
+            case _:
+                raise TypeError("Unsupported Spark dynamic class reducer")
+
+
+def _worker_model(model: type[BaseModel]) -> type[BaseModel]:
+    """Preflight Spark transport and capture only the resolved model."""
+    try:
+        buffer = BytesIO()
+        _ModelPickler(buffer).dump(model)
+        # Round-trip only our own in-memory copy, before constructing the UDF.
+        return cloudpickle.loads(buffer.getvalue())
+    except (PicklingError, TypeError, AttributeError) as exc:
+        raise TypeError("Spark cannot serialize the response model and its validators") from exc
+
+
 def _pydantic_to_spark_schema(model: type[BaseModel]) -> StructType:
     fields = []
     for field_name, field in model.model_fields.items():
@@ -719,12 +754,8 @@ def responses_udf(
         spark_schema = _pydantic_to_spark_schema(response_format)
         # Carry the class in Spark's native closure. Rebuilding it from JSON
         # schema would discard Python validators, constraints and aliases.
-        response_model = response_format
-        try:
-            cloudpickle.dumps(response_model)
-        except (PicklingError, TypeError, AttributeError) as exc:
-            raise TypeError("Spark cannot serialize the response model and its validators") from exc
-        driver_schema = response_model.model_json_schema()
+        driver_schema = response_format.model_json_schema()
+        response_model = _worker_model(response_format)
         columns = spark_schema.fieldNames()
 
         @_pandas_udf(spark_schema)
