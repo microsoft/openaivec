@@ -713,8 +713,10 @@ class AsyncBatchResponses(Generic[ResponseFormat]):
     """Stateless façade that turns OpenAI's JSON-mode API into a batched API (Async version).
 
     This wrapper allows you to submit *multiple* user prompts in one JSON-mode
-    request and receive the answers in the original order asynchronously. It also
-    controls the maximum number of concurrent requests to the OpenAI API.
+    request and receive the answers in the original order asynchronously.
+    All overlapping calls on this wrapper share one concurrency limit for text
+    requests and media items. A slot covers retries and, for a local document,
+    upload through deletion. Waiting for a slot precedes the request deadline.
 
     Example:
         ```python
@@ -777,7 +779,7 @@ class AsyncBatchResponses(Generic[ResponseFormat]):
     limits: ResponseLimits = field(default_factory=ResponseLimits)
     _vectorized_system_message: str = field(init=False)
     _model_json_schema: dict = field(init=False)
-    _media_semaphore: asyncio.Semaphore = field(init=False, repr=False, compare=False)
+    _request_semaphore: asyncio.Semaphore = field(init=False, repr=False, compare=False)
 
     @classmethod
     def of(
@@ -893,7 +895,8 @@ class AsyncBatchResponses(Generic[ResponseFormat]):
             "_vectorized_system_message",
             _vectorize_system_message(self.system_message),
         )
-        object.__setattr__(self, "_media_semaphore", asyncio.Semaphore(self.cache.max_concurrency))
+        # One cache worker can fan out into several media requests.
+        object.__setattr__(self, "_request_semaphore", asyncio.Semaphore(self.cache.max_concurrency))
 
     @observe(_LOGGER)
     async def _request_llm(self, user_messages: list[Message[str]]) -> ParsedResponse[Response[ResponseFormat]]:
@@ -1014,7 +1017,7 @@ class AsyncBatchResponses(Generic[ResponseFormat]):
         raise RuntimeError("unreachable validation retry loop state")
 
     async def _predict_media(self, value: str, file_bytes: bytes | None) -> ResponseFormat | None:
-        async with self._media_semaphore:
+        async with self._request_semaphore:
             builder = AsyncMultimodalContentBuilder(client=self.client)
             input_messages, uploads = await builder.build_with_uploads(value, file_bytes=file_bytes)
             try:
@@ -1097,7 +1100,8 @@ class AsyncBatchResponses(Generic[ResponseFormat]):
         )
         results: dict[int, ResponseFormat] = {}
         for batch in batches:
-            response = await self._request_llm(batch)
+            async with self._request_semaphore:
+                response = await self._request_llm(batch)
             if response.output_parsed:
                 results.update({message.id: message.body for message in response.output_parsed.assistant_messages})
         return [results.get(message.id) for message in messages]

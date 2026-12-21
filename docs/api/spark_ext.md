@@ -20,8 +20,9 @@ With `P` simultaneous invocations at the same setting, the aggregate upper
 bound is `max_concurrency * P`. One executor can run several tasks, so executor
 count alone is not enough to calculate this bound.
 
-The invocation reuses its limiter, event loop, and bounded cache across Arrow
-batches. Separate invocations do not share caches or a limiter, even when they
+The invocation processes Arrow batches sequentially on a shared event loop
+with a bounded cache. Text and media share the request limit within each batch.
+Separate invocations do not share caches or a limiter, even when they
 use the same UDF or encounter identical inputs. Repeated Spark actions, task
 retries, speculative attempts, and multiple UDF expressions can cause new API
 requests; caching is not an exactly-once execution guarantee.

@@ -98,5 +98,65 @@
       "spark-alias",
       "spark-null"
     ]
+  },
+  {
+    "id": "DRAIN",
+    "issue": 285,
+    "proofs": [
+      "OpenAIVec.Drain.leave_preserves_tasks",
+      "OpenAIVec.Drain.active_preserves_keys",
+      "OpenAIVec.Drain.quiescent_bound"
+    ],
+    "implementation": [
+      "src/openaivec/_cache/proxy.py"
+    ],
+    "test": "tests/_cache/test_drain.py::test_drain_against_lean",
+    "cases": [
+      "drain-success",
+      "drain-error",
+      "drain-cancel"
+    ]
+  },
+  {
+    "id": "ASYNC",
+    "issue": 285,
+    "proofs": [
+      "OpenAIVec.Admission.reachable_bound",
+      "OpenAIVec.Admission.release_frees_slot"
+    ],
+    "implementation": [
+      "src/openaivec/_responses.py",
+      "src/openaivec/spark_ext.py"
+    ],
+    "test": "tests/core/test_admission.py::test_admission_against_lean",
+    "cases": [
+      "admit-mixed",
+      "admit-overlap",
+      "admit-files",
+      "admit-retry",
+      "admit-cancel",
+      "admit-failure",
+      "admit-serial"
+    ]
+  },
+  {
+    "id": "OWNERS",
+    "issue": 285,
+    "proofs": [
+      "OpenAIVec.Ownership.reachable_safe",
+      "OpenAIVec.Ownership.rescue_after_failure",
+      "OpenAIVec.Ownership.stale_preserves_slot"
+    ],
+    "implementation": [
+      "src/openaivec/_cache/proxy.py"
+    ],
+    "test": "tests/_cache/test_ownership.py::test_ownership_against_lean",
+    "cases": [
+      "owners-success",
+      "owners-failure",
+      "owners-cancel",
+      "owners-opposite",
+      "owners-stale"
+    ]
   }
 ]

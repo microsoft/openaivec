@@ -5,6 +5,9 @@ import OpenAIVec.Similarity
 import OpenAIVec.TypedKeys
 import OpenAIVec.FileIdentity
 import OpenAIVec.SparkSchema
+import OpenAIVec.Drain
+import OpenAIVec.Admission
+import OpenAIVec.Ownership
 import OpenAIVec.Execution
 import OpenAIVec.Integrations
 import OpenAIVec.SchemaTasks
@@ -85,6 +88,46 @@ private def checkSparkSchema : CommandElabM (Array Name) := do
         (render codes output).map Prod.fst = codes.map OpenAIVec.SchemaTasks.pythonTranslationAttribute))
   ]
 
+open OpenAIVec.Drain in
+private def checkDrain : CommandElabM (Array Name) := do
+  let pin := Required.checkTheorem `OpenAIVec.Drain
+  return #[
+    ← pin `OpenAIVec.Drain.leave_preserves_tasks
+      (← `(∀ (limit : Nat) (s : Pool), (step limit s .leave).calls.sum = s.calls.sum)),
+    ← pin `OpenAIVec.Drain.active_preserves_keys
+      (← `(∀ (limit : Nat) (s : Pool),
+        (step limit s .leave).calls ≠ [] → (step limit s .leave).keys = s.keys)),
+    ← pin `OpenAIVec.Drain.quiescent_bound
+      (← `(∀ (limit : Nat) (trace : List Action), (run limit trace).calls = [] →
+        (run limit trace).calls.sum = 0 ∧ (run limit trace).keys.length ≤ limit))
+  ]
+
+open OpenAIVec.Admission in
+private def checkAdmission : CommandElabM (Array Name) := do
+  let pin := Required.checkTheorem `OpenAIVec.Admission
+  return #[
+    ← pin `OpenAIVec.Admission.reachable_bound
+      (← `(∀ (limit : Nat) (events : List Event), (run limit events).total ≤ limit)),
+    ← pin `OpenAIVec.Admission.release_frees_slot
+      (← `(∀ (limit : Nat) (s : OpenAIVec.Admission.State) (kind : Kind) (outcome : Outcome),
+        0 < s.count kind → (step limit s (.release kind outcome)).total + 1 = s.total))
+  ]
+
+open OpenAIVec.Ownership in
+private def checkOwnership : CommandElabM (Array Name) := do
+  let pin := Required.checkTheorem `OpenAIVec.Ownership
+  return #[
+    ← pin `OpenAIVec.Ownership.reachable_safe
+      (← `(∀ trace : List Action, Safe (run trace))),
+    ← pin `OpenAIVec.Ownership.rescue_after_failure
+      (← `(∀ (s : Slot) (token : Nat) (result : Outcome), s.owners = [token] → result ≠ .success →
+        token ∈ (step s (.finish token result)).notified ∧
+        (step (step s (.finish token result)) .acquire).owners = [s.next])),
+    ← pin `OpenAIVec.Ownership.stale_preserves_slot
+      (← `(∀ (s : Slot) (token : Nat) (result : Outcome),
+        token ∉ s.owners → step s (.finish token result) = s))
+  ]
+
 -- Audit every model module and export verified theorem names for the documentation.
 run_cmd do
   let env ← getEnv
@@ -101,6 +144,9 @@ run_cmd do
   required := required ++ (← checkTypedKeys)
   required := required ++ (← checkFileIdentity)
   required := required ++ (← checkSparkSchema)
+  required := required ++ (← checkDrain)
+  required := required ++ (← checkAdmission)
+  required := required ++ (← checkOwnership)
   let allowed := #[`propext, `Classical.choice, `Quot.sound]
   let mut theorems : Array Json := #[]
   for (name, info) in env.constants.toList do
@@ -128,7 +174,10 @@ run_cmd do
         ("SIMILARITY", OpenAIVec.Similarity.cases),
         ("KEYS", OpenAIVec.TypedKeys.cases),
         ("FILE", OpenAIVec.FileIdentity.cases),
-        ("SPARK", OpenAIVec.SparkSchema.cases)]),
+        ("SPARK", OpenAIVec.SparkSchema.cases),
+        ("DRAIN", OpenAIVec.Drain.cases),
+        ("ASYNC", OpenAIVec.Admission.cases),
+        ("OWNERS", OpenAIVec.Ownership.cases)]),
       ("OPENAIVEC_TASK_CONFORMANCE", OpenAIVec.SchemaTasks.taskConformance),
       ("OPENAIVEC_EXECUTION_CONFORMANCE", OpenAIVec.Execution.conformanceJson),
       ("OPENAIVEC_INTEGRATIONS_CONFORMANCE", OpenAIVec.Integrations.conformanceJson)] do

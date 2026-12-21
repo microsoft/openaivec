@@ -47,6 +47,17 @@ errors, the cache bisects the chunk, preserves order, and lowers the next adapti
 size. It allows up to 16 split levels, propagates an irreducible size error, and
 leaves other errors to their owning layer. An async cache instance limits mapper
 calls across overlapping operations using its shared `max_concurrency`.
+
+On one `AsyncBatchResponses` instance, text and media share a single request
+limit, including overlapping calls. A slot covers a text request and its retries
+or a media request with its upload, retries and cleanup. Independent instances
+have separate limits. These limits assume sequential SDK operations per slot.
+
+On failure or cancellation the async mapper cancels outstanding workers and
+waits for them to finish before releasing remaining keys. Progress depends on
+the event loop scheduling waiters and workers eventually returning or handling
+cancellation. Cache retention limits can be exceeded while calls are active.
+
 Progress bars require `show_progress=True` and a kernel-backed notebook.
 
 Cache backends may provide bulk reads, writes, and recency updates, with per-key
