@@ -48,7 +48,10 @@ not update LRU order; call `touch_many` after consuming the fetched keys.
 Because `get_many` returns a Python dictionary, requesting distinct keys that
 compare equal in Python (for example, `1` and `True`) together raises
 `ValueError` rather than silently combining them; individual lookups remain
-distinct.
+distinct. Both `BatchCache.map` and `AsyncBatchCache.map` use typed identity
+throughout when backed by DuckDB. They accept such mixed inputs together and
+return each result in its original position. The default in-memory cache
+uses Python equality.
 
 ## Schema inference and parsing
 

@@ -128,7 +128,10 @@ in which case the cleanup error is propagated. Async cleanup awaits the deletion
 attempt. The caller remains responsible for any files uploaded directly
 through the OpenAI client or through the internal builder's standalone
 `build()` method. The cache identifies local files by their contents as well
-as path, so a changed file does not reuse an earlier result.
+as path, so a changed file does not reuse an earlier result. Each input's
+category is fixed when the wrapper selects its cache key. A literal path that
+becomes a file while queued stays literal for that call. A later call can
+select the new file and use its content-specific key.
 
 Some mounted filesystems update only `ctime` when a cold read populates their
 local cache. This transition permits **one additional read**, which must start

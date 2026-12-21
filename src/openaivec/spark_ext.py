@@ -135,6 +135,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
+from pickle import PicklingError
 from types import UnionType
 from typing import Annotated, TypeVar, Union, cast, get_args, get_origin
 
@@ -144,7 +145,7 @@ import pyarrow as pa
 import tiktoken
 from openai import AsyncOpenAI, OpenAI
 from pydantic import BaseModel
-from pyspark import SparkContext
+from pyspark import SparkContext, cloudpickle
 from pyspark.sql import SparkSession
 from pyspark.sql.classic.dataframe import DataFrame as ClassicDataFrame
 from pyspark.sql.pandas.functions import pandas_udf
@@ -171,7 +172,6 @@ from openaivec._provider import setup_fabric as _setup_fabric
 from openaivec._responses import AsyncBatchResponses
 from openaivec._retry import RetryPolicy
 from openaivec._schema import SchemaInferenceInput, SchemaInferenceOutput, SchemaInferer
-from openaivec._serialize import deserialize_base_model, serialize_base_model
 from openaivec._util import TextChunker, run_partition_async
 
 __all__ = [
@@ -580,6 +580,8 @@ def _python_type_to_spark(python_type):
 def _pydantic_to_spark_schema(model: type[BaseModel]) -> StructType:
     fields = []
     for field_name, field in model.model_fields.items():
+        if field.exclude or getattr(field, "exclude_if", None) is not None:
+            raise ValueError(f"Spark cannot represent excluded field {model.__name__}.{field_name}")
         field_type = field.annotation
         # Use outer_type_ to correctly handle types like Optional
         spark_type = _python_type_to_spark(field_type)
@@ -599,15 +601,14 @@ def _safe_cast_str(x: str | None) -> str | None:
         return None
 
 
-def _safe_dump(x: BaseModel | None) -> dict:
-    try:
-        if x is None:
-            return {}
-
-        return x.model_dump()
-    except Exception as e:
-        _LOGGER.info(f"Error during model_dump: {e}")
+def _dump_struct(x: BaseModel | None) -> dict:
+    """Use the declared Python column names, including when wire aliases differ."""
+    if x is None:
         return {}
+    row = x.model_dump(mode="json", by_alias=False)
+    if not isinstance(row, dict) or row.keys() != type(x).model_fields.keys():
+        raise ValueError("Serialized response fields do not match the declared Spark struct")
+    return row
 
 
 def _pandas_udf(return_type: DataType) -> Callable[[Callable[..., object]], UserDefinedFunction]:
@@ -702,6 +703,10 @@ def responses_udf(
         - Monitor provider limits when scaling simultaneous partition invocations
         - Size max_concurrency against active task slots, not executor count alone
         - Use Spark UI to optimize partition sizes relative to batch_size
+        - **Structured output**: Spark must be able to serialize the Pydantic
+          class and its validators. Install modules referenced by the class on
+          every worker at the same revision as the driver. Struct fields use
+          Python names, including when the API uses aliases.
         - **Multimodal**: Local file paths are not accessible from executors.
           Use HTTP(S) URLs or pre-encoded data URIs when ``multimodal=True``.
     """
@@ -712,12 +717,21 @@ def responses_udf(
 
     if issubclass(response_format, BaseModel):
         spark_schema = _pydantic_to_spark_schema(response_format)
-        json_schema_string = serialize_base_model(response_format)
+        # Carry the class in Spark's native closure. Rebuilding it from JSON
+        # schema would discard Python validators, constraints and aliases.
+        response_model = response_format
+        try:
+            cloudpickle.dumps(response_model)
+        except (PicklingError, TypeError, AttributeError) as exc:
+            raise TypeError("Spark cannot serialize the response model and its validators") from exc
+        driver_schema = response_model.model_json_schema()
+        columns = spark_schema.fieldNames()
 
         @_pandas_udf(spark_schema)
         def structure_udf(col: Iterator[pd.Series]) -> Iterator[pd.DataFrame]:
+            if list(response_model.model_fields) != columns or response_model.model_json_schema() != driver_schema:
+                raise ValueError("Spark worker response model differs from the driver schema")
             partition_client = _PartitionClient.of(fabric_config)
-            response_model = deserialize_base_model(json_schema_string)
             cache = AsyncBatchCache[str, BaseModel | None](
                 batch_size=batch_size,
                 max_concurrency=max_concurrency,
@@ -738,9 +752,9 @@ def responses_udf(
                 )
                 predictions = await batch_client.parse(part.tolist())
                 return pd.DataFrame(
-                    [_safe_dump(prediction) for prediction in predictions],
+                    [_dump_struct(prediction) for prediction in predictions],
                     index=part.index,
-                    columns=list(response_model.model_fields),
+                    columns=columns,
                 )
 
             async def cleanup() -> None:

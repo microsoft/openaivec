@@ -45,6 +45,13 @@ requires both the example table and field names and runs schema inference once
 when building the UDF. The inference sample is drawn without replacement from
 the examples and must contain text values. An explicit format skips inference.
 
+Spark transports the Pydantic class with the UDF to keep validation constraints,
+custom validators and aliases. Install the same application modules and versions
+on the driver and workers. Classes that Spark cannot serialize and excluded
+fields are rejected during registration. The worker checks the model schema
+before sending requests. Arrow columns use the Python field names, for example
+`is_` for the translation alias `is`.
+
 Text responses use `StringType`, and an absent parsed text response becomes
 SQL `NULL`. Structured responses use a `StructType` whose fields appear in
 Pydantic model order. An absent structured response produces null values for

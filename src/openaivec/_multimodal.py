@@ -307,6 +307,20 @@ def read_text_file(path: str, *, file_bytes: bytes | None = None) -> str:
     return f"[File: {name}]\n{content}"
 
 
+def _snapshot_text(value: str, file_bytes: bytes | None) -> str | None:
+    """Return batched text or ``None`` for a media request without rechecking the path.
+
+    Only a versioned cache key supplies bytes. A literal remains literal even if
+    a file appears while the request is queued.
+    """
+    if file_bytes is None:
+        return None if is_url(value) and _url_has_media_extension(value) else value
+    suffix = Path(value).suffix.lower()
+    if suffix in _TEXT_DOCUMENT_EXTENSIONS:
+        return read_text_file(value, file_bytes=file_bytes)
+    return None if suffix in _SUPPORTED_MEDIA_EXTENSIONS else value
+
+
 def _file_version(stat: os.stat_result) -> tuple[int, int, int, int, int]:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 

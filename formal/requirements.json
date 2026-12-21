@@ -35,5 +35,68 @@
       "sim-ordinary",
       "sim-empty"
     ]
+  },
+  {
+    "id": "KEYS",
+    "issue": 282,
+    "proofs": [
+      "OpenAIVec.TypedKeys.work_membership",
+      "OpenAIVec.TypedKeys.restore_alignment"
+    ],
+    "implementation": [
+      "src/openaivec/_cache/proxy.py",
+      "src/openaivec/_cache/_backend.py"
+    ],
+    "test": "tests/_cache/test_typed_keys.py::test_typed_keys_against_lean",
+    "cases": [
+      "keys-cold",
+      "keys-warm",
+      "keys-zero",
+      "keys-nested",
+      "keys-overlap"
+    ]
+  },
+  {
+    "id": "FILE",
+    "issue": 283,
+    "proofs": [
+      "OpenAIVec.FileIdentity.resolve_preserves_identity",
+      "OpenAIVec.FileIdentity.file_requires_matching_version"
+    ],
+    "implementation": [
+      "src/openaivec/_multimodal.py",
+      "src/openaivec/_responses.py"
+    ],
+    "test": "tests/core/test_file_identity.py::test_file_identity_against_lean",
+    "cases": [
+      "file-appears-text",
+      "file-appears-image",
+      "file-appears-pdf",
+      "file-changed",
+      "file-removed",
+      "file-stable",
+      "file-url"
+    ]
+  },
+  {
+    "id": "SPARK",
+    "issue": 284,
+    "proofs": [
+      "OpenAIVec.SparkSchema.acceptance_preserved",
+      "OpenAIVec.SparkSchema.columns_preserved"
+    ],
+    "implementation": [
+      "src/openaivec/spark_ext.py"
+    ],
+    "test": "tests/core/test_spark_schema.py::test_spark_schema_against_lean",
+    "cases": [
+      "spark-valid",
+      "spark-unaligned",
+      "spark-bound",
+      "spark-emotion",
+      "spark-extra",
+      "spark-alias",
+      "spark-null"
+    ]
   }
 ]

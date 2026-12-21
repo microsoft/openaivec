@@ -308,6 +308,10 @@ class DuckDBCacheBackend(Generic[T]):
         encoded = list(dict.fromkeys(_encode_key(key) for key in keys))
         if len({_decode_key(key) for key in encoded}) != len(encoded):
             raise ValueError("bulk lookup cannot represent different key types that compare equal in a dict")
+        return {_decode_key(key): value for key, value in self._get_many_encoded(encoded).items()}
+
+    def _get_many_encoded(self, encoded: list[str]) -> dict[str, T]:
+        """Preserve distinct persistent identities for proxy lookups."""
         if not encoded:
             return {}
         with self._lock:
@@ -318,11 +322,14 @@ class DuckDBCacheBackend(Generic[T]):
                     [encoded[start : start + _SQL_CHUNK_SIZE]],
                 ).fetchall()
                 blobs.update(rows)
-            return {_decode_key(key): pickle.loads(blobs[key]) for key in encoded if key in blobs}
+            return {key: pickle.loads(blobs[key]) for key in encoded if key in blobs}
 
     def put_many(self, items: list[tuple[Hashable, T]]) -> None:
         """Upsert entries in order in bounded SQL batches and one transaction."""
-        encoded = list({_encode_key(key): pickle.dumps(value) for key, value in items}.items())
+        self._put_many_encoded([(_encode_key(key), value) for key, value in items])
+
+    def _put_many_encoded(self, items: list[tuple[str, T]]) -> None:
+        encoded = list({key: pickle.dumps(value) for key, value in items}.items())
         if not encoded:
             return
         with self._lock:
@@ -349,7 +356,9 @@ class DuckDBCacheBackend(Generic[T]):
 
     def touch_many(self, keys: list[Hashable]) -> None:
         """Update LRU order in one transactional SQL statement per chunk."""
-        encoded = list(dict.fromkeys(_encode_key(key) for key in keys))
+        self._touch_many_encoded(list(dict.fromkeys(_encode_key(key) for key in keys)))
+
+    def _touch_many_encoded(self, encoded: list[str]) -> None:
         if not encoded:
             return
         with self._lock:

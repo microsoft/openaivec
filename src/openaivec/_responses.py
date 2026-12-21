@@ -19,11 +19,9 @@ from openaivec._model import PreparedTask, ResponseFormat
 from openaivec._multimodal import (
     AsyncMultimodalContentBuilder,
     MultimodalContentBuilder,
-    is_multimodal_input,
-    is_readable_text_file,
+    _snapshot_text,
     local_file_cache_key,
     read_local_file_for_cache_key,
-    read_text_file,
 )
 from openaivec._retry import RetryPolicy, call_with_retry, call_with_retry_async, retry_deadline
 
@@ -253,6 +251,20 @@ def _resolve_cache_key(key: str) -> tuple[str, bytes | None]:
         path, _ = key.rsplit("\0", 1)
         return path, read_local_file_for_cache_key(path, key)
     return key, None
+
+
+def _partition_inputs(keys: list[str]) -> tuple[dict[int, str], dict[int, tuple[str, bytes | None]]]:
+    """Route by the selected cache identity, retaining original row positions."""
+    text: dict[int, str] = {}
+    media: dict[int, tuple[str, bytes | None]] = {}
+    for index, key in enumerate(keys):
+        value, file_bytes = _resolve_cache_key(key)
+        body = _snapshot_text(value, file_bytes)
+        if body is None:
+            media[index] = (value, file_bytes)
+        else:
+            text[index] = body
+    return text, media
 
 
 def _ensure_files_unchanged(keys: list[str]) -> None:
@@ -642,32 +654,17 @@ class BatchResponses(Generic[ResponseFormat]):
             messages: list[Message[str]] = [Message(id=i, body=m) for i, m in enumerate(user_messages)]
             return self._predict_text(messages)
 
-        text_indices: list[int] = []
-        multimodal_indices: list[int] = []
-        resolved_inputs = [_resolve_cache_key(key) for key in user_messages]
-        resolved_messages: list[str] = [msg for msg, _ in resolved_inputs]
-
-        for i, (msg, file_bytes) in enumerate(resolved_inputs):
-            if is_multimodal_input(msg):
-                multimodal_indices.append(i)
-            else:
-                if is_readable_text_file(msg):
-                    resolved_messages[i] = read_text_file(msg, file_bytes=file_bytes)
-                text_indices.append(i)
-
+        text, media = _partition_inputs(user_messages)
         results: list[ResponseFormat | None] = [None] * len(user_messages)
 
-        if text_indices:
-            text_messages: list[Message[str]] = [
-                Message(id=i, body=resolved_messages[idx]) for i, idx in enumerate(text_indices)
-            ]
+        if text:
+            text_messages = [Message[str](id=i, body=body) for i, body in enumerate(text.values())]
             text_results = self._predict_text(text_messages)
-            for orig_idx, result in zip(text_indices, text_results):
+            for orig_idx, result in zip(text, text_results):
                 results[orig_idx] = result
 
         builder = MultimodalContentBuilder(client=self.client)
-        for idx in multimodal_indices:
-            msg, file_bytes = resolved_inputs[idx]
+        for idx, (msg, file_bytes) in media.items():
             input_messages, uploads = builder.build_with_uploads(msg, file_bytes=file_bytes)
             try:
                 results[idx] = self._request_multimodal(input_messages)
@@ -1043,31 +1040,17 @@ class AsyncBatchResponses(Generic[ResponseFormat]):
             messages: list[Message[str]] = [Message(id=i, body=m) for i, m in enumerate(user_messages)]
             return await self._predict_text(messages)
 
-        text_indices: list[int] = []
-        multimodal_indices: list[int] = []
-        resolved_inputs = [_resolve_cache_key(key) for key in user_messages]
-        resolved_messages: list[str] = [msg for msg, _ in resolved_inputs]
-
-        for i, (msg, file_bytes) in enumerate(resolved_inputs):
-            if is_multimodal_input(msg):
-                multimodal_indices.append(i)
-            else:
-                if is_readable_text_file(msg):
-                    resolved_messages[i] = read_text_file(msg, file_bytes=file_bytes)
-                text_indices.append(i)
-
+        text, media = _partition_inputs(user_messages)
         results: list[ResponseFormat | None] = [None] * len(user_messages)
 
-        if text_indices:
-            text_messages: list[Message[str]] = [
-                Message(id=i, body=resolved_messages[idx]) for i, idx in enumerate(text_indices)
-            ]
+        if text:
+            text_messages = [Message[str](id=i, body=body) for i, body in enumerate(text.values())]
             text_results = await self._predict_text(text_messages)
-            for orig_idx, result in zip(text_indices, text_results):
+            for orig_idx, result in zip(text, text_results):
                 results[orig_idx] = result
 
-        if multimodal_indices:
-            tasks = [asyncio.create_task(self._predict_media(*resolved_inputs[idx])) for idx in multimodal_indices]
+        if media:
+            tasks = [asyncio.create_task(self._predict_media(*item)) for item in media.values()]
             cancelled = False
             try:
                 remaining = set(tasks)
@@ -1097,7 +1080,7 @@ class AsyncBatchResponses(Generic[ResponseFormat]):
                 raise errors[0]
             if cancelled or any(isinstance(outcome, asyncio.CancelledError) for outcome in media_results):
                 raise asyncio.CancelledError
-            for idx, result in zip(multimodal_indices, media_results):
+            for idx, result in zip(media, media_results):
                 results[idx] = cast(ResponseFormat | None, result)
 
         return results

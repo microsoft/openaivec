@@ -2,6 +2,9 @@ import Lean
 import Required
 import OpenAIVec.Rows
 import OpenAIVec.Similarity
+import OpenAIVec.TypedKeys
+import OpenAIVec.FileIdentity
+import OpenAIVec.SparkSchema
 import OpenAIVec.Execution
 import OpenAIVec.Integrations
 import OpenAIVec.SchemaTasks
@@ -45,6 +48,43 @@ private def checkSimilarity : CommandElabM (Array Name) := do
         query ∈ queries ∧ target ∈ targets ∧ value = score query target))
   ]
 
+open OpenAIVec.TypedKeys in
+private def checkTypedKeys : CommandElabM (Array Name) := do
+  let pin := Required.checkTheorem `OpenAIVec.TypedKeys
+  return #[
+    ← pin `OpenAIVec.TypedKeys.work_membership
+      (← `(∀ {Key Identity : Type} [DecidableEq Identity] (encode : Key → Identity),
+        Function.Injective encode → ∀ (blocked inputs : List Key) (key : Key),
+        encode key ∈ plan encode blocked inputs ↔ key ∈ inputs ∧ key ∉ blocked)),
+    ← pin `OpenAIVec.TypedKeys.restore_alignment
+      (← `(∀ {Key Identity Value : Type} (encode : Key → Identity) (lookup : Identity → Value)
+        (inputs : List Key) (index : Nat),
+        (restore encode lookup inputs)[index]? = inputs[index]?.map (fun key => lookup (encode key))))
+  ]
+
+open OpenAIVec.FileIdentity in
+private def checkFileIdentity : CommandElabM (Array Name) := do
+  let pin := Required.checkTheorem `OpenAIVec.FileIdentity
+  return #[
+    ← pin `OpenAIVec.FileIdentity.resolve_preserves_identity
+      (← `(∀ (key : Identity) (observed : Option String) (published : Identity),
+        resolve key observed = some published → published = key)),
+    ← pin `OpenAIVec.FileIdentity.file_requires_matching_version
+      (← `(∀ (path version : String) (observed : Option String),
+        resolve (.file path version) observed = some (.file path version) ↔ observed = some version))
+  ]
+
+open OpenAIVec.SparkSchema in
+private def checkSparkSchema : CommandElabM (Array Name) := do
+  let pin := Required.checkTheorem `OpenAIVec.SparkSchema
+  return #[
+    ← pin `OpenAIVec.SparkSchema.acceptance_preserved
+      (← `(∀ input : Sentiment, workerAccepts input = true ↔ valid input)),
+    ← pin `OpenAIVec.SparkSchema.columns_preserved
+      (← `(∀ (codes : List String) (output : Option (String → String)),
+        (render codes output).map Prod.fst = codes.map OpenAIVec.SchemaTasks.pythonTranslationAttribute))
+  ]
+
 -- Audit every model module and export verified theorem names for the documentation.
 run_cmd do
   let env ← getEnv
@@ -58,6 +98,9 @@ run_cmd do
   let mut required ← Required.check
   required := required ++ (← checkRows)
   required := required ++ (← checkSimilarity)
+  required := required ++ (← checkTypedKeys)
+  required := required ++ (← checkFileIdentity)
+  required := required ++ (← checkSparkSchema)
   let allowed := #[`propext, `Classical.choice, `Quot.sound]
   let mut theorems : Array Json := #[]
   for (name, info) in env.constants.toList do
@@ -82,7 +125,10 @@ run_cmd do
   for (envName, conformance) in [
       ("OPENAIVEC_CONTRACT_CASES", Json.mkObj [
         ("ROWS", OpenAIVec.Rows.cases),
-        ("SIMILARITY", OpenAIVec.Similarity.cases)]),
+        ("SIMILARITY", OpenAIVec.Similarity.cases),
+        ("KEYS", OpenAIVec.TypedKeys.cases),
+        ("FILE", OpenAIVec.FileIdentity.cases),
+        ("SPARK", OpenAIVec.SparkSchema.cases)]),
       ("OPENAIVEC_TASK_CONFORMANCE", OpenAIVec.SchemaTasks.taskConformance),
       ("OPENAIVEC_EXECUTION_CONFORMANCE", OpenAIVec.Execution.conformanceJson),
       ("OPENAIVEC_INTEGRATIONS_CONFORMANCE", OpenAIVec.Integrations.conformanceJson)] do

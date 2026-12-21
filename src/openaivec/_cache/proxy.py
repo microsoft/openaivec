@@ -7,12 +7,13 @@ from typing import Any, Generic, TypeVar, cast
 from openai import APIStatusError, BadRequestError
 
 from openaivec._cache import BatchSizeSuggester
-from openaivec._cache._backend import CacheBackend, InMemoryCacheBackend
+from openaivec._cache._backend import CacheBackend, DuckDBCacheBackend, InMemoryCacheBackend, _encode_key
 
 __all__ = []
 
 S = TypeVar("S", bound=Hashable)
 T = TypeVar("T")
+R = TypeVar("R")
 DEFAULT_MANAGED_CACHE_SIZE = 4096
 _MAX_SIZE_SPLITS = 16
 _SIZE_ERROR_CODES = frozenset(
@@ -40,6 +41,19 @@ def _default_cache_backend() -> InMemoryCacheBackend:
     return InMemoryCacheBackend()
 
 
+def _duckdb_inputs(items: list[S], mapper: Callable[[list[S]], R]) -> tuple[list[str], Callable[[list[str]], R]]:
+    """Use persistent identity throughout a map and pass the original keys to the mapper."""
+    encoded = [_encode_key(key) for key in items]
+    originals: dict[str, S] = {}
+    for identity, key in zip(encoded, items):
+        originals.setdefault(identity, key)
+
+    def submit(batch: list[str]) -> R:
+        return mapper([originals[identity] for identity in batch])
+
+    return encoded, submit
+
+
 class BatchCacheBase(Generic[S, T]):
     """Common utilities shared by BatchCache and AsyncBatchCache.
 
@@ -64,6 +78,9 @@ class BatchCacheBase(Generic[S, T]):
     def _touch_keys_unlocked(cache: CacheBackend[S, T], keys: list[S]) -> None:
         """Mark keys as recently used in an ordered cache."""
         unique = BatchCacheBase._unique_in_order(keys)
+        if isinstance(cache, DuckDBCacheBackend):
+            cache._touch_many_encoded(cast(list[str], unique))
+            return
         touch_many = getattr(cache, "touch_many", None)
         if callable(touch_many):
             touch_many(unique)
@@ -78,6 +95,8 @@ class BatchCacheBase(Generic[S, T]):
         if not keys:
             return {}
         unique = BatchCacheBase._unique_in_order(keys)
+        if isinstance(cache, DuckDBCacheBackend):
+            return cast(dict[S, T], cache._get_many_encoded(cast(list[str], unique)))
         get_many = getattr(cache, "get_many", None)
         if callable(get_many):
             return cast(dict[S, T], get_many(unique))
@@ -87,6 +106,9 @@ class BatchCacheBase(Generic[S, T]):
     def _put_values_unlocked(cache: CacheBackend[S, T], items: list[tuple[S, T]]) -> None:
         """Store results in order, using bulk I/O if available."""
         if not items:
+            return
+        if isinstance(cache, DuckDBCacheBackend):
+            cache._put_many_encoded(cast(list[tuple[str, T]], items))
             return
         put_many = getattr(cache, "put_many", None)
         if callable(put_many):
@@ -217,7 +239,9 @@ class BatchCache(BatchCacheBase[S, T], Generic[S, T]):
     deduplicates inputs while preserving order, and ensures that concurrent calls do
     not duplicate work via an in-flight registry. All public behavior is preserved
     while minimizing redundant requests and maintaining input order in the output.
-    Valid ``None`` results are cached like any other value.
+    Valid ``None`` results are cached like any other value. With a
+    ``DuckDBCacheBackend``, deduplication and ownership use persistent typed
+    keys, so the mapper can receive both ``1`` and ``True`` as distinct inputs.
 
     When ``batch_size=None``, automatic batch size optimization is enabled,
     dynamically adjusting batch sizes based on execution time to maintain optimal
@@ -528,6 +552,12 @@ class BatchCache(BatchCacheBase[S, T], Generic[S, T]):
             # [[1, 2], [3]]
             ```
         """
+        if isinstance(self.cache, DuckDBCacheBackend):
+            encoded, submit = _duckdb_inputs(items, map_func)
+            return cast("BatchCache[str, T]", self).__map(encoded, submit)
+        return self.__map(items, map_func)
+
+    def __map(self, items: list[S], map_func: Callable[[list[S]], list[T]]) -> list[T]:
         self.__enter_map()
         try:
             if self.__all_cached(items):
@@ -554,7 +584,8 @@ class AsyncBatchCache(BatchCacheBase[S, T], Generic[S, T]):
     awaits it in mini-batches. It deduplicates inputs, maintains cache
     consistency, and coordinates concurrent coroutines to avoid duplicate work
     via an in-flight registry of asyncio events. Valid ``None`` results are
-    cached like any other value.
+    cached like any other value. A ``DuckDBCacheBackend`` distinguishes typed
+    keys such as ``1`` and ``True``, including across overlapping calls.
 
     When ``batch_size=None``, automatic batch size optimization is enabled,
     dynamically adjusting batch sizes based on execution time to maintain optimal
@@ -864,6 +895,12 @@ class AsyncBatchCache(BatchCacheBase[S, T], Generic[S, T]):
             # ['v:1', 'v:1', 'v:2']
             ```
         """
+        if isinstance(self.cache, DuckDBCacheBackend):
+            encoded, submit = _duckdb_inputs(items, map_func)
+            return await cast("AsyncBatchCache[str, T]", self).__map(encoded, submit)
+        return await self.__map(items, map_func)
+
+    async def __map(self, items: list[S], map_func: Callable[[list[S]], Awaitable[list[T]]]) -> list[T]:
         await self.__enter_map()
         try:
             if await self.__all_cached(items):
