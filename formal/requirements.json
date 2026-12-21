@@ -1,0 +1,363 @@
+[
+  {
+    "id": "ROWS",
+    "issue": 281,
+    "proofs": [
+      "OpenAIVec.Rows.isolated_read",
+      "OpenAIVec.Rows.release_preserves_others",
+      "OpenAIVec.Rows.encode_preserves_columns"
+    ],
+    "implementation": [
+      "src/openaivec/pandas_ext/_common.py"
+    ],
+    "test": "tests/pandas_ext/test_row_isolation.py::test_rows_against_lean",
+    "cases": [
+      "rows-overlap",
+      "rows-shadow",
+      "rows-duplicate-index"
+    ]
+  },
+  {
+    "id": "SIMILARITY",
+    "issue": 281,
+    "proofs": [
+      "OpenAIVec.Similarity.candidate_provenance"
+    ],
+    "implementation": [
+      "src/openaivec/duckdb_ext/_similarity.py"
+    ],
+    "test": "tests/duckdb_ext/test_similarity_provenance.py::test_similarity_against_lean",
+    "cases": [
+      "sim-shadow",
+      "sim-case",
+      "sim-qualified",
+      "sim-candidates",
+      "sim-ordinary",
+      "sim-empty"
+    ]
+  },
+  {
+    "id": "KEYS",
+    "issue": 282,
+    "proofs": [
+      "OpenAIVec.TypedKeys.work_membership",
+      "OpenAIVec.TypedKeys.restore_alignment"
+    ],
+    "implementation": [
+      "src/openaivec/_cache/proxy.py",
+      "src/openaivec/_cache/_backend.py"
+    ],
+    "test": "tests/_cache/test_typed_keys.py::test_typed_keys_against_lean",
+    "cases": [
+      "keys-cold",
+      "keys-warm",
+      "keys-zero",
+      "keys-nested",
+      "keys-overlap"
+    ]
+  },
+  {
+    "id": "FILE",
+    "issue": 283,
+    "proofs": [
+      "OpenAIVec.FileIdentity.resolve_preserves_identity",
+      "OpenAIVec.FileIdentity.file_requires_matching_version"
+    ],
+    "implementation": [
+      "src/openaivec/_multimodal.py",
+      "src/openaivec/_responses.py"
+    ],
+    "test": "tests/core/test_file_identity.py::test_file_identity_against_lean",
+    "cases": [
+      "file-appears-text",
+      "file-appears-image",
+      "file-appears-pdf",
+      "file-changed",
+      "file-removed",
+      "file-stable",
+      "file-url"
+    ]
+  },
+  {
+    "id": "SPARK",
+    "issue": 284,
+    "proofs": [
+      "OpenAIVec.SparkSchema.acceptance_preserved",
+      "OpenAIVec.SparkSchema.columns_preserved"
+    ],
+    "implementation": [
+      "src/openaivec/spark_ext.py"
+    ],
+    "test": "tests/core/test_spark_schema.py::test_spark_schema_against_lean",
+    "cases": [
+      "spark-valid",
+      "spark-unaligned",
+      "spark-bound",
+      "spark-emotion",
+      "spark-extra",
+      "spark-alias",
+      "spark-null"
+    ]
+  },
+  {
+    "id": "DRAIN",
+    "issue": 285,
+    "proofs": [
+      "OpenAIVec.Drain.leave_preserves_tasks",
+      "OpenAIVec.Drain.active_preserves_keys",
+      "OpenAIVec.Drain.quiescent_bound"
+    ],
+    "implementation": [
+      "src/openaivec/_cache/proxy.py"
+    ],
+    "test": "tests/_cache/test_drain.py::test_drain_against_lean",
+    "cases": [
+      "drain-success",
+      "drain-error",
+      "drain-cancel"
+    ]
+  },
+  {
+    "id": "ASYNC",
+    "issue": 285,
+    "proofs": [
+      "OpenAIVec.Admission.reachable_bound",
+      "OpenAIVec.Admission.release_frees_slot"
+    ],
+    "implementation": [
+      "src/openaivec/_responses.py",
+      "src/openaivec/spark_ext.py"
+    ],
+    "test": "tests/core/test_admission.py::test_admission_against_lean",
+    "cases": [
+      "admit-mixed",
+      "admit-overlap",
+      "admit-files",
+      "admit-retry",
+      "admit-cancel",
+      "admit-failure",
+      "admit-serial"
+    ]
+  },
+  {
+    "id": "OWNERS",
+    "issue": 285,
+    "proofs": [
+      "OpenAIVec.Ownership.reachable_safe",
+      "OpenAIVec.Ownership.rescue_after_failure",
+      "OpenAIVec.Ownership.stale_preserves_slot",
+      "OpenAIVec.Ownership.wait_does_not_hold_claims"
+    ],
+    "implementation": [
+      "src/openaivec/_cache/proxy.py"
+    ],
+    "test": "tests/_cache/test_ownership.py::test_ownership_against_lean",
+    "cases": [
+      "owners-success",
+      "owners-failure",
+      "owners-cancel",
+      "owners-opposite",
+      "owners-stale"
+    ]
+  },
+  {
+    "id": "PLAN",
+    "issue": 286,
+    "proofs": [
+      "OpenAIVec.Payload.protected_preserved",
+      "OpenAIVec.Payload.extension_preserved"
+    ],
+    "implementation": [
+      "src/openaivec/_responses.py",
+      "src/openaivec/_embeddings.py",
+      "src/openaivec/_schema/infer.py",
+      "src/openaivec/_payload.py"
+    ],
+    "test": "tests/core/test_payload.py::test_payload_against_lean",
+    "cases": [
+      "embed-input",
+      "embed-model",
+      "embed-provider",
+      "respond-input",
+      "respond-model",
+      "respond-instructions",
+      "respond-text",
+      "respond-format",
+      "respond-cap",
+      "respond-provider"
+    ]
+  },
+  {
+    "id": "ALIGN",
+    "issue": 286,
+    "proofs": [
+      "OpenAIVec.Alignment.key_and_value_at",
+      "OpenAIVec.Alignment.rejected_chunk_preserves_earlier",
+      "OpenAIVec.Alignment.accepted_keys"
+    ],
+    "implementation": [
+      "src/openaivec/_responses.py",
+      "src/openaivec/_embeddings.py",
+      "src/openaivec/_cache/proxy.py"
+    ],
+    "test": "tests/core/test_alignment.py::test_alignment_against_lean",
+    "cases": [
+      "align-permuted",
+      "align-absent",
+      "align-duplicate",
+      "align-missing",
+      "align-unknown"
+    ]
+  },
+  {
+    "id": "RETRY",
+    "issue": 287,
+    "proofs": [
+      "OpenAIVec.RetryBudget.attempt_bound",
+      "OpenAIVec.RetryBudget.starts_before_deadline",
+      "OpenAIVec.RetryBudget.terminal_stops",
+      "OpenAIVec.RetryBudget.elapsed_accounting"
+    ],
+    "implementation": [
+      "src/openaivec/_responses.py",
+      "src/openaivec/_retry.py"
+    ],
+    "test": "tests/core/test_retry_budget.py::test_retry_budget_against_lean",
+    "cases": [
+      "retry-tight",
+      "retry-exhausted",
+      "retry-invalid",
+      "retry-terminal",
+      "retry-cancel",
+      "retry-deadline",
+      "retry-late",
+      "retry-cap",
+      "retry-no-deadline"
+    ]
+  },
+  {
+    "id": "UPLOADS",
+    "issue": 287,
+    "proofs": [
+      "OpenAIVec.Uploads.issued_file_gets_one_delete",
+      "OpenAIVec.Uploads.cleanup_failure_is_terminal",
+      "OpenAIVec.Uploads.only_prediction_size_may_split"
+    ],
+    "implementation": [
+      "src/openaivec/_responses.py",
+      "src/openaivec/_multimodal.py",
+      "src/openaivec/_cache/proxy.py"
+    ],
+    "test": "tests/core/test_upload_traces.py::test_uploads_against_lean",
+    "cases": [
+      "upload-ok",
+      "upload-failed",
+      "upload-prediction",
+      "upload-correction",
+      "upload-validation",
+      "upload-delete",
+      "upload-both",
+      "upload-cancel",
+      "upload-cancel-delete"
+    ]
+  },
+  {
+    "id": "BOUNDS",
+    "issue": 288,
+    "proofs": [
+      "OpenAIVec.Bounds.check_exact",
+      "OpenAIVec.Bounds.reversed_rejected",
+      "OpenAIVec.Bounds.tight_interval",
+      "OpenAIVec.Bounds.null_iff_nullable"
+    ],
+    "implementation": [
+      "src/openaivec/_schema/spec.py",
+      "src/openaivec/_schema/infer.py"
+    ],
+    "test": "tests/_schema/test_bounds.py::test_bounds_against_lean",
+    "cases": [
+      "bounds-min",
+      "bounds-max",
+      "bounds-neg-min",
+      "bounds-neg-max",
+      "bounds-edge",
+      "bounds-large",
+      "bounds-reversed",
+      "bounds-unbounded"
+    ]
+  },
+  {
+    "id": "PROVIDER",
+    "issue": 289,
+    "proofs": [
+      "OpenAIVec.Provider.setup_routes",
+      "OpenAIVec.Provider.cleanup_owned"
+    ],
+    "implementation": [
+      "src/openaivec/spark_ext.py",
+      "src/openaivec/_di.py",
+      "src/openaivec/_provider.py"
+    ],
+    "test": "tests/core/test_provider_transitions.py::test_provider_against_lean",
+    "cases": [
+      "custom-openai",
+      "custom-azure",
+      "local-fabric-entra",
+      "fabric-openai",
+      "openai-azure",
+      "azure-principal",
+      "principal-entra",
+      "principal-ambient",
+      "azure-fabric",
+      "fabric-unused"
+    ]
+  },
+  {
+    "id": "ADAPT",
+    "issue": 290,
+    "proofs": [
+      "OpenAIVec.Adaptive.mismatch_excluded",
+      "OpenAIVec.Adaptive.reduction_bounds",
+      "OpenAIVec.Adaptive.first_touch_retention",
+      "OpenAIVec.Adaptive.split_call_bound",
+      "OpenAIVec.Adaptive.target_stays_positive"
+    ],
+    "implementation": [
+      "src/openaivec/_cache/optimize.py",
+      "src/openaivec/_cache/proxy.py"
+    ],
+    "test": "tests/_cache/test_adaptive_contract.py::test_adaptive_against_lean",
+    "cases": [
+      "adapt-short",
+      "adapt-long",
+      "adapt-full",
+      "adapt-tail",
+      "adapt-slow",
+      "adapt-floor",
+      "adapt-split",
+      "adapt-lru",
+      "adapt-hit"
+    ]
+  },
+  {
+    "id": "CHECKPOINT",
+    "issue": 291,
+    "proofs": [
+      "OpenAIVec.Checkpoint.committed_id_not_repeated",
+      "OpenAIVec.Checkpoint.recovered_progress",
+      "OpenAIVec.Checkpoint.publication_complete",
+      "OpenAIVec.Checkpoint.resumed_work_complete"
+    ],
+    "implementation": [
+      "skills/openaivec-skill/scripts/bulk_runner.py"
+    ],
+    "test": "tests/skills/test_bulk_runner.py::test_checkpoint_against_lean",
+    "cases": [
+      "cp-before",
+      "cp-after",
+      "cp-count",
+      "cp-pilot",
+      "cp-final"
+    ]
+  }
+]

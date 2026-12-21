@@ -40,19 +40,36 @@ later chunk fails.
 
 A positive `batch_size` sets the maximum number of keys in a cache chunk.
 `batch_size=None` lets the timing-based suggester adapt the size, targeting 30 to
-60 seconds per measured batch. A nonpositive setting groups all remaining owned
-keys in one cache chunk. Endpoint request limits and size-error recovery can split
-any of these chunks. For HTTP 413 or recognized OpenAI context and request-size
-errors, the cache bisects the chunk, preserves order, and lowers the next adaptive
-size. It allows up to 16 split levels, propagates an irreducible size error, and
+60 seconds per measured batch. Only successful measurements with the expected
+result count contribute to the estimate. `min_batch_size` is a floor for the
+next adaptive target. A short tail or size recovery can still issue smaller
+requests. A nonpositive setting groups all remaining owned keys in one cache
+chunk. Endpoint request limits and size-error recovery can split
+any of these chunks. For prediction failures with HTTP 413 or a recognized
+context or request-size error, the cache bisects the chunk, preserves order,
+and lowers the next adaptive size. Upload and deletion failures propagate without
+splitting. It allows up to 16 split levels, propagates an irreducible size error, and
 leaves other errors to their owning layer. An async cache instance limits mapper
 calls across overlapping operations using its shared `max_concurrency`.
+
+On one `AsyncBatchResponses` instance, text and media share a single request
+limit, including overlapping calls. A slot covers a text request and its retries
+or a media request with its upload, retries and cleanup. Independent instances
+have separate limits. These limits assume sequential SDK operations per slot.
+
+On failure or cancellation the async mapper cancels outstanding workers and
+waits for them to finish before releasing remaining keys. Progress depends on
+the event loop scheduling waiters and workers eventually returning or handling
+cancellation. Cache retention limits can be exceeded while calls are active.
+
 Progress bars require `show_progress=True` and a kernel-backed notebook.
 
 Cache backends may provide bulk reads, writes, and recency updates, with per-key
 operations as the fallback. Bulk reads retain cached `None` and leave recency
 unchanged until results are consumed. Optional retention limits evict the
-least recently used entries after the last active call exits.
+least recently used entries after the last active call exits. Each successful
+map touches each distinct key once in first-occurrence order. For example,
+`[1, 2, 1]` returns three results and retains key `2` at capacity one.
 `DuckDBCacheBackend` supports reuse across successive processes or sessions through a DuckDB
 file, with typed keys and serialized values. Open only cache data you
 trust. Cache keys do not include the client, model, prompt, schema, or other API
@@ -69,6 +86,15 @@ All core functionality is accessible through the main package imports:
 
 ::: openaivec.AsyncBatchResponses
 
+### Provider options
+
+Use `extra_body` for provider-specific extensions. Both Embeddings and Responses
+reject `input` or `model` in that mapping, even when a value matches the request.
+Responses also reserves `instructions`, `text`, `text_format` and `max_output_tokens`.
+Pass `max_output_tokens` directly so the planner can count it. Pass options such
+as `text={"verbosity": "low"}` directly to preserve the generated format.
+Schema inference applies the same Responses checks.
+
 ### Responses request budgets
 
 Text Responses requests are planned against a conservative **128,000-token**
@@ -83,6 +109,9 @@ before any requests for that cache chunk are sent. Results preserve IDs, order,
 and cache deduplication across request splits. Parsed results must include each
 request ID exactly once. Invalid IDs enter the validation correction path, and
 an absent parsed result produces a cacheable `None` for each affected input.
+The cache publishes a chunk after all its subrequests succeed. If one returns
+invalid IDs and exhausts its corrections, earlier completed cache chunks remain
+available. Successful subrequests in the failing chunk can run again.
 
 Check the actual **context window and output requirements** of your model or
 Azure deployment. The default is not model metadata and token counts are
@@ -128,7 +157,10 @@ in which case the cleanup error is propagated. Async cleanup awaits the deletion
 attempt. The caller remains responsible for any files uploaded directly
 through the OpenAI client or through the internal builder's standalone
 `build()` method. The cache identifies local files by their contents as well
-as path, so a changed file does not reuse an earlier result.
+as path, so a changed file does not reuse an earlier result. Each input's
+category is fixed when the wrapper selects its cache key. A literal path that
+becomes a file while queued stays literal for that call. A later call can
+select the new file and use its content-specific key.
 
 Some mounted filesystems update only `ctime` when a cold read populates their
 local cache. This transition permits **one additional read**, which must start

@@ -5,7 +5,7 @@ license: MIT
 compatibility: Requires Python 3.11+, openaivec, DuckDB, and network access to the selected OpenAI-compatible service. Excel and relational sources require support in the installed DuckDB version and an available extension; installing one requires explicit approval. Fabric built-in models require a supported Fabric notebook runtime.
 metadata:
   author: microsoft
-  version: "2.0.0"
+  version: "2.0.1"
   repository: https://github.com/microsoft/openaivec
 ---
 

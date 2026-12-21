@@ -41,8 +41,15 @@ keep the first occurrence of each label. Generated Python member names retain
 the original JSON values, including labels that contain spaces or punctuation.
 Every declared field is required. A field marked `nullable` may contain `null`.
 
-`FieldSpec.minimum` and `maximum` enforce inclusive, finite numeric bounds;
-integer bounds must be whole numbers. `FieldSpec.boolean_value` enforces a
+`FieldSpec.minimum` and `maximum` enforce inclusive, finite numeric bounds.
+Supply JSON numbers. Integer bounds use exact integers, including `9007199254740993`.
+A floating-point bound on an integer field must be a whole number with magnitude
+below `2**53`. Use an integer literal for larger bounds to avoid rounding.
+A float field rejects integer bounds that cannot be represented exactly in
+binary64. These rules apply to the generated Pydantic model. Provider and
+DataFrame types may impose narrower ranges.
+
+`FieldSpec.boolean_value` enforces a
 fixed boolean. Unsupported type/constraint combinations and reversed bounds
 fail model construction. Descriptions provide **semantic guidance only**; they
 do not impose additional runtime constraints. The extraction prompt's field

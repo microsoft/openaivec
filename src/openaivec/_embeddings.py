@@ -11,6 +11,7 @@ from openai.types import Embedding
 from openaivec._cache import AsyncBatchCache, BatchCache
 from openaivec._cache.proxy import DEFAULT_MANAGED_CACHE_SIZE
 from openaivec._log import observe
+from openaivec._payload import _for_call
 from openaivec._retry import RetryPolicy, call_with_retry, call_with_retry_async, retry_deadline
 
 __all__ = []
@@ -201,7 +202,7 @@ class BatchEmbeddings:
         Returns:
             list[NDArray[np.float32]]: Embedding vectors aligned to ``inputs``.
         """
-        return self.cache.map(inputs, self._embed_chunk)
+        return self.cache.map(inputs, _for_call(self, responses=False)._embed_chunk)
 
 
 @dataclass(frozen=True)
@@ -356,4 +357,4 @@ class AsyncBatchEmbeddings:
         Returns:
             list[NDArray[np.float32]]: Embedding vectors aligned to ``inputs``.
         """
-        return await self.cache.map(inputs, self._embed_chunk)
+        return await self.cache.map(inputs, _for_call(self, responses=False)._embed_chunk)

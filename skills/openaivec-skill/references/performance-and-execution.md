@@ -191,7 +191,12 @@ A failed statement raises; it never becomes an empty successful result.
 Previously committed chunks remain in the helper's temporary tables. There
 is no final output until the full mapping and restored row count validate.
 After an explicit recovery decision in the same process, `run` skips those
-committed chunks. Do not switch model/prompt/schema and reuse old mappings.
+committed chunks. After an interrupted insert or count, `progress()` reconciles
+the counters against the committed rows. Reuse the same runner, connection and
+temporary tables. If the pilot was interrupted, review the recovered pilot and
+obtain approval before running the full scope. A resumed final step checks any
+existing result table against the mapping. Do not switch model/prompt/schema
+and reuse old mappings.
 Execution-only limits such as concurrency or bounded transport retry settings
 may be reduced during approved recovery; interpretation-affecting options
 must stay identical.

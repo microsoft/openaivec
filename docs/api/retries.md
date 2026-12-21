@@ -83,6 +83,16 @@ results, but cannot forcibly interrupt a blocking transport. A smaller explicit
 request timeout is preserved. Deadline exhaustion raises `TimeoutError`; an
 async cancellation is propagated without retrying, and cache workers are drained.
 
+### File operation failures
+
+Only prediction size errors are eligible for chunk splitting. A failed upload
+or deletion, including HTTP 413, propagates without resubmitting the chunk.
+The wrapper attempts deletion once per received file ID at the SDK boundary.
+The SDK can perform its own transport retries. If deletion fails during cancellation, the
+caller sees the deletion error. A successful cleanup preserves cancellation. Concurrent prediction
+and cleanup errors may be reported together in an `ExceptionGroup`. The client
+cannot clean up an upload whose ID never reached it.
+
 ## Validation Is Separate
 
 `max_validation_retries=3` controls additional schema/ID corrections for batched

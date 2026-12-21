@@ -65,9 +65,9 @@ class BulkRunner:
     on_progress: Callable[[BulkProgress], None] | None
     clock: Callable[[], float]
     _elapsed_seconds: float = field(default=0.0, init=False)
-    _completed_inputs: int = field(default=0, init=False)
-    _succeeded_inputs: int = field(default=0, init=False)
+    _counts: tuple[int, int] | None = field(default=(0, 0), init=False)
     _pilot_ready: bool = field(default=False, init=False)
+    _restore_started: bool = field(default=False, init=False)
     _complete: bool = field(default=False, init=False)
 
     @classmethod
@@ -184,14 +184,24 @@ class BulkRunner:
     def _table(self, suffix: str) -> str:
         return f"temp.main.{_identifier(f'{self.prefix}_{suffix}')}"
 
+    def _committed_counts(self) -> tuple[int, int]:
+        """Reconcile an interrupted checkpoint without scanning past results on every update."""
+        if self._counts is None:
+            completed, succeeded = _fetch_row(
+                self.conn.sql(f"SELECT count(*), count(ai_result) FROM {self._table('results')}")
+            )
+            self._counts = completed, succeeded
+        return self._counts
+
     def progress(self, phase: str = "processing") -> BulkProgress:
         """Read committed progress locally; a missing result is unresolved, not retried."""
+        completed, succeeded = self._committed_counts()
         return BulkProgress(
             phase=phase,
-            completed_inputs=self._completed_inputs,
+            completed_inputs=completed,
             total_inputs=self.plan.unique_inputs,
-            succeeded_inputs=self._succeeded_inputs,
-            unresolved_inputs=self._completed_inputs - self._succeeded_inputs,
+            succeeded_inputs=succeeded,
+            unresolved_inputs=completed - succeeded,
             elapsed_seconds=self._elapsed_seconds,
         )
 
@@ -211,7 +221,11 @@ class BulkRunner:
         if not work_ids:
             return
         self._emit(phase)
+        prior_completed, prior_succeeded = self._committed_counts()
         started = self.clock()
+        # DuckDB may have committed even if the caller never sees execute() return.
+        # Keep both counters invalid until the new mapping has been checked.
+        self._counts = None
         try:
             self.conn.execute(
                 f"""
@@ -236,8 +250,7 @@ class BulkRunner:
         )
         if completed != len(work_ids):
             raise ValueError("The checkpoint mapping is incomplete; do not continue or export.")
-        self._completed_inputs += completed
-        self._succeeded_inputs += succeeded
+        self._counts = prior_completed + completed, prior_succeeded + succeeded
         self._emit(phase)
 
     def pilot(
@@ -315,19 +328,27 @@ class BulkRunner:
             pending = list(range(first, min(first + self.checkpoint_size, self.plan.unique_inputs + 1)))
             self._evaluate(pending, "processing")
         mapped_inputs = _fetch_row(self.conn.sql(f"SELECT count(*) FROM {self._table('results')}"))[0]
-        if mapped_inputs != self.plan.unique_inputs or self._completed_inputs != mapped_inputs:
+        if mapped_inputs != self.plan.unique_inputs or self._committed_counts()[0] != mapped_inputs:
             raise ValueError("The mapping is incomplete; no final result was materialized.")
         self._emit("restoring")
-        self.conn.execute(
-            f"""
-            CREATE TEMP TABLE {_identifier(f"{self.prefix}_processed")} AS
+        projection = f"""
             SELECT s.*, r.ai_result FROM {source} AS s
             LEFT JOIN {self._table("results")} AS r USING (input_text)
-            """
-        )
+        """
+        # A previous CREATE may have committed before validation was interrupted.
+        # Never replace a table, and validate any reused output against the mapping.
+        retry = self._restore_started
+        self._restore_started = True
+        guard = "IF NOT EXISTS " if retry else ""
+        name = _identifier(f"{self.prefix}_processed")
+        self.conn.execute(f"CREATE TEMP TABLE {guard}{name} AS {projection}")
         output_rows = _fetch_row(self.conn.sql(f"SELECT count(*) FROM {self._table('processed')}"))[0]
         if output_rows != self.plan.source_rows:
             raise ValueError("Source and result counts differ; do not export this run.")
+        if retry:
+            difference = self.conn.sql(f"SELECT * FROM {self._table('processed')} EXCEPT ALL {projection} LIMIT 1")
+            if difference.fetchone() is not None:
+                raise ValueError("The restored rows do not match the committed mapping; do not export this run.")
         self._complete = True
         self._emit("complete")
         return self.result()

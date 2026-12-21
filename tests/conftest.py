@@ -401,3 +401,21 @@ def spark_session():
         spark.stop()
     except ImportError:
         pytest.skip("PySpark not available")
+
+
+@pytest.fixture
+def contract_cases(request):
+    """Record only cases actually consumed by this comparison."""
+    import json
+    from pathlib import Path
+
+    path = os.environ.get("OPENAIVEC_CONTRACT_CASES")
+    if not path:
+        pytest.skip("Generate contract cases with formal/Verify.lean")
+
+    def observed(cases):
+        for case in cases:
+            request.node.user_properties.append(("lean_case", case["id"]))
+            yield case
+
+    return {key: observed(cases) for key, cases in json.loads(Path(path).read_text(encoding="utf-8")).items()}

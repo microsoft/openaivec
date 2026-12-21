@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import math
 import re
+import sys
 from enum import Enum
 from types import GenericAlias
 from typing import Any, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field, create_model
+from pydantic import BaseModel, ConfigDict, Field, create_model, field_validator
 
 __all__: list[str] = []
 
@@ -62,10 +64,22 @@ class FieldSpec(BaseModel):
             "contained 'name' is used to derive the generated nested Pydantic model class name."
         ),
     )
-    minimum: float | None = Field(default=None, description="Inclusive lower bound for an integer or float field.")
-    maximum: float | None = Field(default=None, description="Inclusive upper bound for an integer or float field.")
+    minimum: int | float | None = Field(
+        default=None, description="Inclusive lower bound for an integer or float field."
+    )
+    maximum: int | float | None = Field(
+        default=None, description="Inclusive upper bound for an integer or float field."
+    )
     boolean_value: bool | None = Field(default=None, description="Required value for a boolean field, if fixed.")
     nullable: bool = Field(default=False, description="Whether the required field may contain null.")
+
+    @field_validator("minimum", "maximum", mode="before")
+    @classmethod
+    def _numeric_bound(cls, value: Any) -> int | float | None:
+        """Preserve native JSON integers and reject lossy coercion of other types."""
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
+            raise ValueError("Bounds must be JSON numbers or null.")
+        return value
 
 
 class EnumSpec(BaseModel):
@@ -131,17 +145,30 @@ def _field_constraints(field: FieldSpec) -> dict[str, Any]:
         raise ValueError(f"Field '{field.name}': minimum/maximum require an integer or float field.")
     if field.minimum is not None and field.maximum is not None and field.minimum > field.maximum:
         raise ValueError(f"Field '{field.name}': minimum must not exceed maximum.")
-    if field.type == "integer":
-        for bound in (field.minimum, field.maximum):
-            if bound is not None and (not float("-inf") < bound < float("inf") or not float(bound).is_integer()):
-                raise ValueError(f"Field '{field.name}': integer bounds must be finite whole numbers.")
-    if numeric:
-        for bound in (field.minimum, field.maximum):
-            if bound is not None and not float("-inf") < bound < float("inf"):
-                raise ValueError(f"Field '{field.name}': numeric bounds must be finite.")
+
+    def normalize(bound: int | float | None) -> int | float | None:
+        if bound is None:
+            return None
+        if field.type == "integer":
+            if isinstance(bound, int):
+                return bound
+            if not bound.is_integer() or abs(bound) >= 2**53:
+                raise ValueError(
+                    f"Field '{field.name}': integer bounds must be finite whole numbers. "
+                    "Use an integer literal for magnitudes of 2**53 or greater."
+                )
+            return int(bound)
+        if isinstance(bound, int):
+            # Float constraints are evaluated in binary64 by the generated model.
+            if abs(bound) > sys.float_info.max or float(bound) != bound:
+                raise ValueError(f"Field '{field.name}': bound is not exactly representable as a float.")
+        elif not math.isfinite(bound):
+            raise ValueError(f"Field '{field.name}': numeric bounds must be finite.")
+        return float(bound)
+
     if field.boolean_value is not None and field.type != "boolean":
         raise ValueError(f"Field '{field.name}': boolean_value requires a boolean field.")
-    return {"ge": field.minimum, "le": field.maximum}
+    return {"ge": normalize(field.minimum), "le": normalize(field.maximum)}
 
 
 def _build_model(model_spec: ObjectSpec) -> type[BaseModel]:

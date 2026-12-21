@@ -323,3 +323,114 @@ def test_accepts_duckdb_case_insensitive_source_identifiers(bulk_module, conn, b
     assert runner.plan.source_rows == 1
     runner.pilot(approved=True)
     assert runner.run(pilot_approved=True).fetchall() == [(1, "a", "done:a")]
+
+
+class _CheckpointCut:
+    """Interrupt the live connection at one SQL boundary, without mocking the commit."""
+
+    def __init__(self, conn, cut):
+        self.conn = conn
+        self.cut = cut
+        self.inserted = False
+
+    def __getattr__(self, name):
+        return getattr(self.conn, name)
+
+    def execute(self, sql, *args, **kwargs):
+        insert = sql.lstrip().startswith("INSERT INTO")
+        if insert and self.cut == "before":
+            raise InterruptedError("before")
+        result = self.conn.execute(sql, *args, **kwargs)
+        if insert:
+            self.inserted = True
+            if self.cut == "after":
+                raise InterruptedError("after")
+        if self.cut == "restore" and sql.lstrip().startswith("CREATE TEMP TABLE"):
+            raise InterruptedError("restore")
+        return result
+
+    def sql(self, query, *args, **kwargs):
+        if self.inserted and self.cut == "count" and "count(ai_result)" in query:
+            raise InterruptedError("count")
+        return self.conn.sql(query, *args, **kwargs)
+
+
+def _counts(progress):
+    return [progress.completed_inputs, progress.succeeded_inputs, progress.unresolved_inputs]
+
+
+def _interrupt(runner, cut, pilot):
+    conn = runner.conn
+    if not pilot:
+        runner.pilot(approved=True, work_ids=[1])
+    runner.conn = _CheckpointCut(conn, cut)
+    try:
+        with pytest.raises(InterruptedError, match=cut):
+            if pilot:
+                runner.pilot(approved=True, work_ids=[1])
+            else:
+                runner.run(pilot_approved=True)
+    finally:
+        runner.conn = conn
+    with pytest.raises(ValueError, match="not complete"):
+        runner.result()
+    with pytest.raises(PermissionError):
+        runner.run()
+
+
+@pytest.mark.parametrize("cut", ["before", "after", "count", "restore"])
+def test_checkpoint_recovery(bulk_module, conn, batch, cut):
+    stage(conn, ["a", "b", None, "b", "z"])
+    batch.unresolved.add("b")
+    runner = bulk_module.BulkRunner.of(conn, source_table="staged", udf_name="ai_process", checkpoint_size=1)
+    _interrupt(runner, cut, False)
+    # Resume directly, without a progress read that might repair a stale counter.
+    rows = runner.run(pilot_approved=True).fetchall()
+    assert [row[-1] for row in rows] == ["done:a", None, None, None, "done:z"]
+    assert batch.counts == Counter(a=1, b=1, z=1)
+    assert _counts(runner.progress()) == [3, 2, 1]
+
+
+def test_checkpoint_against_lean(bulk_module, conn, batch, contract_cases):
+    batch.unresolved.add("b")
+    for index, case in enumerate(contract_cases["CHECKPOINT"]):
+        source = f"staged_{index}"
+        conn.execute(f"CREATE TEMP TABLE {source} (row_id BIGINT, input_text VARCHAR)")
+        conn.executemany(f"INSERT INTO {source} VALUES (?, ?)", list(reversed(case["source"])))
+        batch.batches.clear()
+        events = []
+        runner = bulk_module.BulkRunner.of(
+            conn,
+            source_table=source,
+            udf_name="ai_process",
+            prefix=f"run_{index}",
+            checkpoint_size=1,
+            on_progress=events.append,
+        )
+        _interrupt(runner, case["cut"], case["pilot"])
+        assert _counts(runner.progress()) == case["progress"], case["id"]
+        committed = batch.counts
+        if case["pilot"]:
+            with pytest.raises(ValueError, match="pilot"):
+                runner.run(pilot_approved=True)
+            runner.pilot(approved=True, work_ids=[1])
+        rows = runner.run(pilot_approved=True).fetchall()
+        assert batch.counts - committed == Counter(case["remaining"]), case["id"]
+        assert [[row_id, text] for row_id, text, _ in rows] == case["source"], case["id"]
+        assert [[row_id, value] for row_id, _, value in rows] == case["result"], case["id"]
+        assert _counts(events[-1]) == case["complete"] and events[-1].phase == "complete", case["id"]
+        assert runner.result().fetchall() == rows
+        assert batch.counts == Counter(a=1, b=1, z=1)
+
+
+def test_interrupted_restore_rejects_changed_output(bulk_module, conn, batch):
+    stage(conn, ["a", "b", "a"])
+    runner = bulk_module.BulkRunner.of(conn, source_table="staged", udf_name="ai_process")
+    _interrupt(runner, "restore", False)
+    conn.execute("UPDATE bulk_processed SET ai_result = 'unrelated' WHERE row_id = 0")
+    with pytest.raises(ValueError, match="committed mapping"):
+        runner.run(pilot_approved=True)
+    with pytest.raises(ValueError, match="not complete"):
+        runner.result()
+    assert conn.sql("SELECT ai_result FROM bulk_processed WHERE row_id = 0").fetchone() == ("unrelated",)
+    assert batch.counts == Counter(a=1, b=1)
