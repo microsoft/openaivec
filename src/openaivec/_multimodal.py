@@ -25,6 +25,8 @@ from urllib.parse import urlparse
 from openai import AsyncOpenAI, OpenAI
 from openai.types.responses import EasyInputMessageParam, ResponseInputContentParam, ResponseInputParam
 
+from openaivec._cache.proxy import _non_batch_request
+
 __all__: list[str] = []
 
 _FILE_EXTENSIONS = frozenset(
@@ -305,6 +307,20 @@ def read_text_file(path: str, *, file_bytes: bytes | None = None) -> str:
         else Path(path).read_text(encoding="utf-8", errors="replace")
     )
     return f"[File: {name}]\n{content}"
+
+
+def _snapshot_text(value: str, file_bytes: bytes | None) -> str | None:
+    """Return batched text or ``None`` for a media request without rechecking the path.
+
+    Only a versioned cache key supplies bytes. A literal remains literal even if
+    a file appears while the request is queued.
+    """
+    if file_bytes is None:
+        return None if is_url(value) and _url_has_media_extension(value) else value
+    suffix = Path(value).suffix.lower()
+    if suffix in _TEXT_DOCUMENT_EXTENSIONS:
+        return read_text_file(value, file_bytes=file_bytes)
+    return None if suffix in _SUPPORTED_MEDIA_EXTENSIONS else value
 
 
 def _file_version(stat: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -593,7 +609,8 @@ class MultimodalContentBuilder:
     def cleanup_uploads(self, file_ids: tuple[str, ...]) -> None:
         """Delete request-scoped files after the final API attempt."""
         for file_id in file_ids:
-            self.client.files.delete(file_id)
+            with _non_batch_request(cleanup=True):
+                self.client.files.delete(file_id)
 
     def _build_url(self, url: str) -> ResponseInputParam:
         """Build input messages for a media URL.
@@ -642,13 +659,14 @@ class MultimodalContentBuilder:
         Returns:
             str: The ``file_id`` of the uploaded file.
         """
-        if file_bytes is None:
-            with open(path, "rb") as f:
-                uploaded = self.client.files.create(file=f, purpose="assistants")
-        else:
-            with BytesIO(file_bytes) as f:
-                setattr(f, "name", Path(path).name)
-                uploaded = self.client.files.create(file=f, purpose="assistants")
+        with _non_batch_request():
+            if file_bytes is None:
+                with open(path, "rb") as f:
+                    uploaded = self.client.files.create(file=f, purpose="assistants")
+            else:
+                with BytesIO(file_bytes) as f:
+                    setattr(f, "name", Path(path).name)
+                    uploaded = self.client.files.create(file=f, purpose="assistants")
         return uploaded.id
 
 
@@ -709,7 +727,8 @@ class AsyncMultimodalContentBuilder:
 
         async def delete_files() -> None:
             for file_id in file_ids:
-                await self.client.files.delete(file_id)
+                with _non_batch_request(cleanup=True):
+                    await self.client.files.delete(file_id)
 
         pending = asyncio.create_task(delete_files())
         cancelled = False
@@ -780,16 +799,20 @@ class AsyncMultimodalContentBuilder:
             return await self._upload_stream(f)
 
     async def _upload_stream(self, file: Any) -> str:
-        pending = asyncio.create_task(self.client.files.create(file=file, purpose="assistants"))
+        async def upload() -> str:
+            with _non_batch_request():
+                return (await self.client.files.create(file=file, purpose="assistants")).id
+
+        pending = asyncio.create_task(upload())
         try:
-            return (await asyncio.shield(pending)).id
+            return await asyncio.shield(pending)
         except asyncio.CancelledError:
             while True:
                 try:
-                    uploaded = await asyncio.shield(pending)
+                    file_id = await asyncio.shield(pending)
                     break
                 except asyncio.CancelledError:
                     if pending.done():
                         raise
-            await self.cleanup_uploads((uploaded.id,))
+            await self.cleanup_uploads((file_id,))
             raise

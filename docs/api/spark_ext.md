@@ -10,7 +10,16 @@ workers. An Azure setup without an API key also masks any inherited Azure API
 key, allowing Entra ID authentication. The worker environment uses empty
 values to override credentials that a running executor JVM may have inherited;
 restart Spark if the executor JVM itself must forget previously configured
-secrets. Recreate UDFs after switching if their model/deployment names change.
+secrets.
+
+Use setup calls sequentially and register fresh UDFs after switching. Spark
+setup replaces previously registered clients, including explicit driver
+clients, without closing them. Keep a reference to close any clients you own.
+An invocation closes a Fabric client it created and leaves configured clients
+open. When switching away from `setup_entra_id`, OpenAIVec restores the prior
+identity where its own overrides are still in place. A keyless Azure setup
+can therefore use an ambient service principal. Driver and worker environments
+must provide equivalent credentials for the same route to be selected.
 
 ## Concurrency and Cache Scope
 
@@ -20,8 +29,9 @@ With `P` simultaneous invocations at the same setting, the aggregate upper
 bound is `max_concurrency * P`. One executor can run several tasks, so executor
 count alone is not enough to calculate this bound.
 
-The invocation reuses its limiter, event loop, and bounded cache across Arrow
-batches. Separate invocations do not share caches or a limiter, even when they
+The invocation processes Arrow batches sequentially on a shared event loop
+with a bounded cache. Text and media share the request limit within each batch.
+Separate invocations do not share caches or a limiter, even when they
 use the same UDF or encounter identical inputs. Repeated Spark actions, task
 retries, speculative attempts, and multiple UDF expressions can cause new API
 requests; caching is not an exactly-once execution guarantee.
@@ -44,6 +54,15 @@ also require non-empty strings and return `ArrayType(FloatType())`.
 requires both the example table and field names and runs schema inference once
 when building the UDF. The inference sample is drawn without replacement from
 the examples and must contain text values. An explicit format skips inference.
+
+Spark transports the Pydantic class with the UDF to keep validation constraints,
+custom validators and aliases. Install the same application modules and versions
+on the driver and workers. A local model must have resolved types. OpenAIVec
+omits Pydantic's saved namespace of local variables when copying the class.
+Validators still carry their actual dependencies. Keep clients and secrets
+out of closures. Classes that Spark cannot serialize and excluded fields are rejected during registration. The worker checks the model schema
+before sending requests. Arrow columns use the Python field names, for example
+`is_` for the translation alias `is`.
 
 Text responses use `StringType`, and an absent parsed text response becomes
 SQL `NULL`. Structured responses use a `StructType` whose fields appear in

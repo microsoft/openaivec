@@ -271,11 +271,8 @@ def _provide_async_bearer_token_provider() -> AsyncBearerTokenProvider:
 # ---------------------------------------------------------------------------
 
 
-def _register_default_providers() -> None:
-    """Install the library's default provider graph into the shared container."""
-    CONTAINER.register(ResponsesModelName, lambda: ResponsesModelName("gpt-6-luna"))
-    CONTAINER.register(EmbeddingsModelName, lambda: EmbeddingsModelName("text-embedding-3-small"))
-
+def _register_environment_clients() -> None:
+    """Rebind only the credential graph and its clients after explicit setup."""
     CONTAINER.register(OpenAIAPIKey, lambda: OpenAIAPIKey(os.getenv("OPENAI_API_KEY")))
     CONTAINER.register(AzureOpenAIAPIKey, lambda: AzureOpenAIAPIKey(os.getenv("AZURE_OPENAI_API_KEY")))
     CONTAINER.register(AzureOpenAIBaseURL, lambda: AzureOpenAIBaseURL(os.getenv("AZURE_OPENAI_BASE_URL")))
@@ -285,16 +282,25 @@ def _register_default_providers() -> None:
     CONTAINER.register(KeyVaultSecretName, lambda: KeyVaultSecretName(os.getenv("KEY_VAULT_SECRET_NAME")))
     CONTAINER.register(AzureClientSecret, _provide_azure_client_secret)
 
-    if fabric.is_fabric_environment():
-        fabric.log_environment_info()
-        if fabric.is_partially_configured():
-            fabric.warn_incomplete_configuration()
-
     CONTAINER.register(BearerTokenProvider, _provide_bearer_token_provider)
     CONTAINER.register(AsyncBearerTokenProvider, _provide_async_bearer_token_provider)
 
     CONTAINER.register(OpenAI, provide_openai_client)
     CONTAINER.register(AsyncOpenAI, provide_async_openai_client)
+    CONTAINER._invalidate_instance(SchemaInferer)
+
+
+def _register_default_providers() -> None:
+    """Install the library's default provider graph into the shared container."""
+    CONTAINER.register(ResponsesModelName, lambda: ResponsesModelName("gpt-6-luna"))
+    CONTAINER.register(EmbeddingsModelName, lambda: EmbeddingsModelName("text-embedding-3-small"))
+
+    _register_environment_clients()
+    if fabric.is_fabric_environment():
+        fabric.log_environment_info()
+        if fabric.is_partially_configured():
+            fabric.warn_incomplete_configuration()
+
     CONTAINER.register(tiktoken.Encoding, lambda: tiktoken.get_encoding("o200k_base"))
     CONTAINER.register(TextChunker, lambda: TextChunker(CONTAINER.resolve(tiktoken.Encoding)))
     CONTAINER.register(

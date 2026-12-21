@@ -22,15 +22,21 @@ T = TypeVar("T")
 def _df_rows_to_json_series(df: pd.DataFrame) -> pd.Series:
     """Return a Series of JSON strings representing DataFrame rows.
 
-    Uses DuckDB's ``to_json`` for high-throughput C++ serialisation.
-    Index and name are preserved so downstream operations retain alignment.
+    Each call owns a cursor and a relation for the lifetime of the conversion.
+    Original column names are JSON keys, never SQL identifiers.
     """
-    conn = CONTAINER.resolve(duckdb.DuckDBPyConnection)
-    conn.register("__openaivec_input", df)
-    try:
-        json_col = conn.sql("SELECT to_json(__openaivec_input) AS j FROM __openaivec_input").fetchdf()["j"]
-    finally:
-        conn.unregister("__openaivec_input")
+    with CONTAINER.resolve(duckdb.DuckDBPyConnection).cursor() as cursor:
+        rows = cursor.from_df(df)
+        names = [str(column) for column in df.columns]
+        if len(set(names)) != len(names):
+            # Keep DuckDB's disambiguation for otherwise identical JSON keys.
+            names = rows.columns
+        fields = []
+        for position, name in enumerate(names, start=1):
+            # DuckDB's #n refers to a column by position, even for case variants.
+            fields.extend((duckdb.ConstantExpression(name), duckdb.SQLExpression(f"#{position}")))
+        row_json = duckdb.FunctionExpression("json_object", *fields).alias("j")
+        json_col = rows.select(row_json).fetchdf()["j"]
     return pd.Series(json_col.values, index=df.index, name="record")
 
 

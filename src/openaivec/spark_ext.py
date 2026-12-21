@@ -135,6 +135,8 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
+from io import BytesIO
+from pickle import PicklingError
 from types import UnionType
 from typing import Annotated, TypeVar, Union, cast, get_args, get_origin
 
@@ -142,9 +144,9 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import tiktoken
-from openai import AsyncOpenAI, OpenAI
+from openai import AsyncOpenAI
 from pydantic import BaseModel
-from pyspark import SparkContext
+from pyspark import SparkContext, cloudpickle
 from pyspark.sql import SparkSession
 from pyspark.sql.classic.dataframe import DataFrame as ClassicDataFrame
 from pyspark.sql.pandas.functions import pandas_udf
@@ -166,12 +168,11 @@ from openaivec._cache.proxy import DEFAULT_MANAGED_CACHE_SIZE
 from openaivec._embeddings import AsyncBatchEmbeddings, EmbeddingLimits
 from openaivec._fabric import provide_async_fabric_client
 from openaivec._model import EmbeddingsModelName, PreparedTask, ResponsesModelName
-from openaivec._provider import CONTAINER, get_async_client, provide_async_openai_client, provide_openai_client
+from openaivec._provider import CONTAINER, _register_environment_clients, get_async_client
 from openaivec._provider import setup_fabric as _setup_fabric
 from openaivec._responses import AsyncBatchResponses
 from openaivec._retry import RetryPolicy
 from openaivec._schema import SchemaInferenceInput, SchemaInferenceOutput, SchemaInferer
-from openaivec._serialize import deserialize_base_model, serialize_base_model
 from openaivec._util import TextChunker, run_partition_async
 
 __all__ = [
@@ -222,18 +223,59 @@ class _PartitionClient:
             await self.client.close()
 
 
-def _clear_fabric_setup() -> None:
+@dataclass(frozen=True, repr=False)
+class _SparkCredentials:
+    """Keep track of setup overrides separately from the ambient identity."""
+
+    worker: dict[str, str]
+    values: dict[str, str]
+    driver_before: dict[str, str | None]
+    worker_before: dict[str, str | None]
+
+    def release(self) -> None:
+        for name, written in self.values.items():
+            # Leave edits made by the application since setup alone.
+            if os.environ.get(name) == written:
+                previous = self.driver_before[name]
+                if previous is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = previous
+            if self.worker.get(name) == written:
+                # An absent override would allow a worker's inherited value through.
+                self.worker[name] = self.worker_before[name] or ""
+
+
+def _release_spark_credentials() -> None:
+    if CONTAINER.is_registered(_SparkCredentials):
+        CONTAINER.resolve(_SparkCredentials).release()
+        CONTAINER.unregister(_SparkCredentials)
+
+
+def _setup_environment(
+    spark: SparkSession, values: dict[str, str], responses_model_name: str | None, embeddings_model_name: str | None
+) -> None:
+    worker = spark.sparkContext.environment
+    _release_spark_credentials()
     if CONTAINER.is_registered(_FabricSparkConfig):
         CONTAINER.unregister(_FabricSparkConfig)
-        CONTAINER.register(OpenAI, provide_openai_client)
-        CONTAINER.register(AsyncOpenAI, provide_async_openai_client)
-
-
-def _clear_provider_credentials(sc: SparkContext, *names: str) -> None:
-    """Remove driver credentials and mask inherited values in Spark Python workers."""
-    for name in names:
-        os.environ.pop(name, None)
-        sc.environment[name] = ""
+    CONTAINER.register(SparkSession, lambda: spark)
+    CONTAINER.register(SparkContext, lambda: CONTAINER.resolve(SparkSession).sparkContext)
+    for name in ("OPENAI_API_KEY", "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_BASE_URL"):
+        if name not in values:
+            os.environ.pop(name, None)
+            worker[name] = ""
+    overrides = _SparkCredentials(
+        worker, values, {name: os.environ.get(name) for name in values}, {name: worker.get(name) for name in values}
+    )
+    os.environ.update(values)
+    worker.update(values)
+    CONTAINER.register_instance(_SparkCredentials, overrides)
+    _register_environment_clients()
+    if responses_model_name:
+        CONTAINER.register(ResponsesModelName, lambda: ResponsesModelName(responses_model_name))
+    if embeddings_model_name:
+        CONTAINER.register(EmbeddingsModelName, lambda: EmbeddingsModelName(embeddings_model_name))
 
 
 def setup_fabric(
@@ -278,6 +320,7 @@ def setup_fabric(
         embeddings_model=embeddings_model_name,
         api_version=api_version,
     )
+    _release_spark_credentials()
     CONTAINER.register(SparkSession, lambda: spark)
     CONTAINER.register(SparkContext, lambda: CONTAINER.resolve(SparkSession).sparkContext)
     CONTAINER.register(_FabricSparkConfig, lambda: _FabricSparkConfig(api_version=api_version))
@@ -315,23 +358,7 @@ def setup(
         ```
     """
 
-    _clear_fabric_setup()
-    CONTAINER.register(SparkSession, lambda: spark)
-    CONTAINER.register(SparkContext, lambda: CONTAINER.resolve(SparkSession).sparkContext)
-
-    sc = CONTAINER.resolve(SparkContext)
-    _clear_provider_credentials(sc, "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_BASE_URL")
-    sc.environment["OPENAI_API_KEY"] = api_key
-
-    os.environ["OPENAI_API_KEY"] = api_key
-
-    if responses_model_name:
-        CONTAINER.register(ResponsesModelName, lambda: ResponsesModelName(responses_model_name))
-
-    if embeddings_model_name:
-        CONTAINER.register(EmbeddingsModelName, lambda: EmbeddingsModelName(embeddings_model_name))
-
-    CONTAINER.clear_singletons()
+    _setup_environment(spark, {"OPENAI_API_KEY": api_key}, responses_model_name, embeddings_model_name)
 
 
 def setup_azure(
@@ -382,31 +409,10 @@ def setup_azure(
     if base_url is None:
         raise ValueError("base_url is required")
 
-    _clear_fabric_setup()
-    CONTAINER.register(SparkSession, lambda: spark)
-    CONTAINER.register(SparkContext, lambda: CONTAINER.resolve(SparkSession).sparkContext)
-
-    sc = CONTAINER.resolve(SparkContext)
-    _clear_provider_credentials(sc, "OPENAI_API_KEY")
+    values = {"AZURE_OPENAI_BASE_URL": base_url}
     if api_key:
-        sc.environment["AZURE_OPENAI_API_KEY"] = api_key
-    else:
-        _clear_provider_credentials(sc, "AZURE_OPENAI_API_KEY")
-    sc.environment["AZURE_OPENAI_BASE_URL"] = base_url
-
-    if api_key:
-        os.environ["AZURE_OPENAI_API_KEY"] = api_key
-    else:
-        os.environ.pop("AZURE_OPENAI_API_KEY", None)
-    os.environ["AZURE_OPENAI_BASE_URL"] = base_url
-
-    if responses_model_name:
-        CONTAINER.register(ResponsesModelName, lambda: ResponsesModelName(responses_model_name))
-
-    if embeddings_model_name:
-        CONTAINER.register(EmbeddingsModelName, lambda: EmbeddingsModelName(embeddings_model_name))
-
-    CONTAINER.clear_singletons()
+        values["AZURE_OPENAI_API_KEY"] = api_key
+    _setup_environment(spark, values, responses_model_name, embeddings_model_name)
 
 
 def setup_entra_id(
@@ -423,7 +429,7 @@ def setup_entra_id(
     """Setup Entra ID (Service Principal) authentication for Spark environment.
 
     Configures Azure OpenAI with Service Principal credentials using
-    ``DefaultAzureCredential`` (via ``EnvironmentCredential``).
+    ``ClientSecretCredential``.
     Propagates credentials to both the local process and Spark executors
     via ``sc.environment``.
 
@@ -504,31 +510,17 @@ def setup_entra_id(
                 "Verify the secret exists and has a non-empty value."
             )
 
-    _clear_fabric_setup()
-    CONTAINER.register(SparkSession, lambda: spark)
-    CONTAINER.register(SparkContext, lambda: CONTAINER.resolve(SparkSession).sparkContext)
-
-    sc = CONTAINER.resolve(SparkContext)
-
-    _clear_provider_credentials(sc, "OPENAI_API_KEY", "AZURE_OPENAI_API_KEY")
-
-    sc.environment["AZURE_OPENAI_BASE_URL"] = base_url
-    sc.environment["AZURE_TENANT_ID"] = tenant_id
-    sc.environment["AZURE_CLIENT_ID"] = client_id
-    sc.environment["AZURE_CLIENT_SECRET"] = client_secret
-
-    os.environ["AZURE_OPENAI_BASE_URL"] = base_url
-    os.environ["AZURE_TENANT_ID"] = tenant_id
-    os.environ["AZURE_CLIENT_ID"] = client_id
-    os.environ["AZURE_CLIENT_SECRET"] = client_secret
-
-    if responses_model_name:
-        CONTAINER.register(ResponsesModelName, lambda: ResponsesModelName(responses_model_name))
-
-    if embeddings_model_name:
-        CONTAINER.register(EmbeddingsModelName, lambda: EmbeddingsModelName(embeddings_model_name))
-
-    CONTAINER.clear_singletons()
+    _setup_environment(
+        spark,
+        {
+            "AZURE_OPENAI_BASE_URL": base_url,
+            "AZURE_TENANT_ID": tenant_id,
+            "AZURE_CLIENT_ID": client_id,
+            "AZURE_CLIENT_SECRET": client_secret,
+        },
+        responses_model_name,
+        embeddings_model_name,
+    )
 
 
 def _python_type_to_spark(python_type):
@@ -577,9 +569,45 @@ def _python_type_to_spark(python_type):
         raise ValueError(f"Unsupported type: {python_type}")
 
 
+class _ModelPickler(cloudpickle.CloudPickler):
+    """Copy local models without capturing the driver's defining scope."""
+
+    def reducer_override(self, obj):
+        reduction = super().reducer_override(obj)
+        if reduction is NotImplemented or not isinstance(obj, type) or not issubclass(obj, BaseModel):
+            return reduction
+        # Spark cloudpickle sends these classes by value. Pydantic keeps the
+        # defining frame for forward references, long after types are resolved.
+        # Keep validators and their actual closures, including nested classes.
+        match reduction:
+            case (factory, (meta, name, bases, kwargs, _, extra), (dict() as state, slots), *rest) if (
+                getattr(factory, "__name__", None) == "_make_skeleton_class"
+            ):
+                # Suppress cloudpickle's class tracker so loading a local copy
+                # cannot update an existing driver class in the same process.
+                detached = (meta, name, bases, kwargs, None, extra)
+                state = {**state, "__pydantic_parent_namespace__": None}
+                return (factory, detached, (state, slots), *rest)
+            case _:
+                raise TypeError("Unsupported Spark dynamic class reducer")
+
+
+def _worker_model(model: type[BaseModel]) -> type[BaseModel]:
+    """Preflight Spark transport and capture only the resolved model."""
+    try:
+        buffer = BytesIO()
+        _ModelPickler(buffer).dump(model)
+        # Round-trip only our own in-memory copy, before constructing the UDF.
+        return cloudpickle.loads(buffer.getvalue())
+    except (PicklingError, TypeError, AttributeError) as exc:
+        raise TypeError("Spark cannot serialize the response model and its validators") from exc
+
+
 def _pydantic_to_spark_schema(model: type[BaseModel]) -> StructType:
     fields = []
     for field_name, field in model.model_fields.items():
+        if field.exclude or getattr(field, "exclude_if", None) is not None:
+            raise ValueError(f"Spark cannot represent excluded field {model.__name__}.{field_name}")
         field_type = field.annotation
         # Use outer_type_ to correctly handle types like Optional
         spark_type = _python_type_to_spark(field_type)
@@ -599,15 +627,14 @@ def _safe_cast_str(x: str | None) -> str | None:
         return None
 
 
-def _safe_dump(x: BaseModel | None) -> dict:
-    try:
-        if x is None:
-            return {}
-
-        return x.model_dump()
-    except Exception as e:
-        _LOGGER.info(f"Error during model_dump: {e}")
+def _dump_struct(x: BaseModel | None) -> dict:
+    """Use the declared Python column names, including when wire aliases differ."""
+    if x is None:
         return {}
+    row = x.model_dump(mode="json", by_alias=False)
+    if not isinstance(row, dict) or row.keys() != type(x).model_fields.keys():
+        raise ValueError("Serialized response fields do not match the declared Spark struct")
+    return row
 
 
 def _pandas_udf(return_type: DataType) -> Callable[[Callable[..., object]], UserDefinedFunction]:
@@ -702,6 +729,10 @@ def responses_udf(
         - Monitor provider limits when scaling simultaneous partition invocations
         - Size max_concurrency against active task slots, not executor count alone
         - Use Spark UI to optimize partition sizes relative to batch_size
+        - **Structured output**: Spark must be able to serialize the Pydantic
+          class and its validators. Install modules referenced by the class on
+          every worker at the same revision as the driver. Struct fields use
+          Python names, including when the API uses aliases.
         - **Multimodal**: Local file paths are not accessible from executors.
           Use HTTP(S) URLs or pre-encoded data URIs when ``multimodal=True``.
     """
@@ -712,12 +743,17 @@ def responses_udf(
 
     if issubclass(response_format, BaseModel):
         spark_schema = _pydantic_to_spark_schema(response_format)
-        json_schema_string = serialize_base_model(response_format)
+        # Carry the class in Spark's native closure. Rebuilding it from JSON
+        # schema would discard Python validators, constraints and aliases.
+        driver_schema = response_format.model_json_schema()
+        response_model = _worker_model(response_format)
+        columns = spark_schema.fieldNames()
 
         @_pandas_udf(spark_schema)
         def structure_udf(col: Iterator[pd.Series]) -> Iterator[pd.DataFrame]:
+            if list(response_model.model_fields) != columns or response_model.model_json_schema() != driver_schema:
+                raise ValueError("Spark worker response model differs from the driver schema")
             partition_client = _PartitionClient.of(fabric_config)
-            response_model = deserialize_base_model(json_schema_string)
             cache = AsyncBatchCache[str, BaseModel | None](
                 batch_size=batch_size,
                 max_concurrency=max_concurrency,
@@ -738,9 +774,9 @@ def responses_udf(
                 )
                 predictions = await batch_client.parse(part.tolist())
                 return pd.DataFrame(
-                    [_safe_dump(prediction) for prediction in predictions],
+                    [_dump_struct(prediction) for prediction in predictions],
                     index=part.index,
-                    columns=list(response_model.model_fields),
+                    columns=columns,
                 )
 
             async def cleanup() -> None:

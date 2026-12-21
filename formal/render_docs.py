@@ -21,9 +21,7 @@ def _documentation_files() -> set[str]:
         *skill.rglob("*.md"),
     ]
     return {
-        path.relative_to(ROOT).as_posix()
-        for path in files
-        if path != OUTPUT and ".ipynb_checkpoints" not in path.parts
+        path.relative_to(ROOT).as_posix() for path in files if path != OUTPUT and ".ipynb_checkpoints" not in path.parts
     }
 
 
@@ -35,12 +33,9 @@ def _documentation_link(source: str) -> str:
     return f"[{source}]({REPOSITORY}/{source})"
 
 
-def _render(report: Path) -> str:
+def _render(report: Path, evidence: Path | None = None) -> str:
     entries = json.loads((FORMAL / "coverage.json").read_text(encoding="utf-8"))
-    checked = {
-        row["theorem"]: row["module"]
-        for row in json.loads(report.read_text(encoding="utf-8"))
-    }
+    checked = {row["theorem"]: row["module"] for row in json.loads(report.read_text(encoding="utf-8"))}
     inventory = _documentation_files()
     covered = {source for entry in entries for source in entry["sources"]}
     if covered != inventory:
@@ -64,6 +59,43 @@ def _render(report: Path) -> str:
         "live credentials, and example notebook API calls require separate evidence.",
         "",
     ]
+    if evidence:
+        results = json.loads(evidence.read_text(encoding="utf-8"))
+        lines.extend(["## Implementation comparisons", ""])
+        if results["revision"]:
+            lines.extend([f"Verified revision `{results['revision']}`", ""])
+        lines.extend(
+            [
+                "### AUDIT · [#280](https://github.com/microsoft/openaivec/issues/280)",
+                "",
+                f"[Statement checks]({REPOSITORY}/formal/Required.lean) reject a weaker type, a missing theorem, "
+                "a definition in place of a theorem and a declaration from the wrong module. "
+                f"The [comparison job]({REPOSITORY}/formal/check_contracts.py) checks the required pytest nodes "
+                "and case IDs. The counts below refer to executable examples. They do not measure proof coverage.",
+                "",
+            ]
+        )
+        for item in results["requirements"]:
+            node = item["test"]
+            if node not in results["passed"] or sorted(results["observed"][node]) != sorted(item["cases"]):
+                raise ValueError(f"Incomplete execution evidence for {node}")
+            issue = item["issue"]
+            url = f"https://github.com/microsoft/openaivec/issues/{issue}"
+            lines.extend(
+                [
+                    f"### {item['id']} · [#{issue}]({url})",
+                    "",
+                    f"Compared {len(item['cases'])} cases in [`{node}`]({REPOSITORY}/{node.split('::')[0]}).",
+                    "",
+                    "Implementation in " + ", ".join(f"[`{p}`]({REPOSITORY}/{p})" for p in item["implementation"]),
+                    "",
+                    *(
+                        f"- [`{name}`]({REPOSITORY}/formal/{checked[name].replace('.', '/')}.lean)"
+                        for name in item["proofs"]
+                    ),
+                    "",
+                ]
+            )
     for entry in entries:
         proofs = entry["proofs"]
         tests = entry["evidence"]
@@ -95,11 +127,8 @@ def _render(report: Path) -> str:
             ]
         )
         if tests:
-            lines.extend(
-                ["Implementation evidence", "", *(f"- [`{path}`]({REPOSITORY}/{path})" for path in tests), ""]
-            )
+            lines.extend(["Implementation evidence", "", *(f"- [`{path}`]({REPOSITORY}/{path})" for path in tests), ""])
     return "\n".join(lines)
-
 
 
 def on_page_context(context, *, page, **_kwargs):
@@ -108,11 +137,13 @@ def on_page_context(context, *, page, **_kwargs):
         page.edit_url = f"{REPOSITORY.replace('/blob/', '/edit/')}/formal/coverage.json"
     return context
 
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("theorems", type=Path, help="JSON theorem inventory emitted by Verify.lean")
+    parser.add_argument("--evidence", type=Path)
     args = parser.parse_args()
-    OUTPUT.write_text(_render(args.theorems), encoding="utf-8")
+    OUTPUT.write_text(_render(args.theorems, args.evidence), encoding="utf-8")
 
 
 if __name__ == "__main__":

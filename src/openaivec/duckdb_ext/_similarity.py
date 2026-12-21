@@ -60,21 +60,20 @@ def similarity_search(
     target_text = _quote_identifier(target_text_column)
     query_text = _quote_identifier(query_text_column)
 
+    # Derived tables keep local names out of scope when DuckDB binds the caller's tables.
     sql = f"""
-        WITH queries AS (
-            SELECT row_number() OVER () AS query_id,
-                   q.{query_text} AS query_text,
-                   q.{query_vector} AS query_vector
-            FROM {query} AS q
-        ), candidates AS (
+        SELECT query_id, query_text, target_text, score
+        FROM (
             SELECT q.query_id, q.query_text, t.{target_text} AS target_text,
                    list_cosine_similarity(t.{target_vector}::FLOAT[], q.query_vector::FLOAT[]) AS score
-            FROM queries AS q
+            FROM (
+                SELECT row_number() OVER () AS query_id,
+                       src.{query_text} AS query_text,
+                       src.{query_vector} AS query_vector
+                FROM {query} AS src
+            ) AS q
             CROSS JOIN {target} AS t
-        )
-        SELECT
-            query_id, query_text, target_text, score
-        FROM candidates
+        ) AS candidates
         QUALIFY row_number() OVER (
             PARTITION BY query_id
             ORDER BY score DESC

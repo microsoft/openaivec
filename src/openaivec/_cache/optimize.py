@@ -23,7 +23,9 @@ class BatchSizeSuggester:
     samples when adapting, and targets batch durations between
     ``min_duration`` and ``max_duration``. Mixed-size samples are weighted
     by their item counts when estimating the duration of a full batch; growth
-    requires at least one full-size measurement.
+    requires at least one full-size measurement. The configured
+    ``min_batch_size`` bounds the adaptive target. Short final chunks and
+    recursive splits of a rejected request can be smaller.
     """
 
     current_batch_size: int = 10
@@ -112,7 +114,7 @@ class BatchSizeSuggester:
     def reduce_after_size_error(self, failed_size: int) -> None:
         """Reduce the next automatic batch after a provider request-size error."""
         with self._lock:
-            smaller = max(1, failed_size // 2)
+            smaller = max(self.min_batch_size, failed_size // 2)
             if smaller < self.current_batch_size:
                 self.current_batch_size = smaller
                 self._batch_size_changed_at = datetime.now(timezone.utc)
