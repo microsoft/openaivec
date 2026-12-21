@@ -10,3 +10,7 @@ leanOptions = { warningAsError = true }
 [[lean_lib]]
 name = "Verify"
 leanOptions = { warningAsError = true }
+
+[[lean_lib]]
+name = "Required"
+leanOptions = { warningAsError = true }

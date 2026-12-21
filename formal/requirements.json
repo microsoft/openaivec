@@ -1,0 +1,39 @@
+[
+  {
+    "id": "ROWS",
+    "issue": 281,
+    "proofs": [
+      "OpenAIVec.Rows.isolated_read",
+      "OpenAIVec.Rows.release_preserves_others",
+      "OpenAIVec.Rows.encode_preserves_columns"
+    ],
+    "implementation": [
+      "src/openaivec/pandas_ext/_common.py"
+    ],
+    "test": "tests/pandas_ext/test_row_isolation.py::test_rows_against_lean",
+    "cases": [
+      "rows-overlap",
+      "rows-shadow",
+      "rows-duplicate-index"
+    ]
+  },
+  {
+    "id": "SIMILARITY",
+    "issue": 281,
+    "proofs": [
+      "OpenAIVec.Similarity.candidate_provenance"
+    ],
+    "implementation": [
+      "src/openaivec/duckdb_ext/_similarity.py"
+    ],
+    "test": "tests/duckdb_ext/test_similarity_provenance.py::test_similarity_against_lean",
+    "cases": [
+      "sim-shadow",
+      "sim-case",
+      "sim-qualified",
+      "sim-candidates",
+      "sim-ordinary",
+      "sim-empty"
+    ]
+  }
+]

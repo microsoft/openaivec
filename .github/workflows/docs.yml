@@ -8,6 +8,7 @@ on:
       - "docs/**"
       - "formal/**"
       - "mkdocs.yml"
+      - "pytest.ini"
       - "pyproject.toml"
       - "uv.lock"
       - "skills/openaivec-skill/**"
@@ -24,6 +25,7 @@ on:
       - "docs/**"
       - "formal/**"
       - "mkdocs.yml"
+      - "pytest.ini"
       - "pyproject.toml"
       - "uv.lock"
       - "skills/openaivec-skill/**"
@@ -69,31 +71,33 @@ jobs:
           tar --zstd -xf "$archive" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$release/bin" >> "$GITHUB_PATH"
 
-      - name: Verify Lean contracts and generate documentation
+      - name: Install dependencies via uv
+        run: uv sync --frozen --group docs
+
+      - name: Audit Lean statements and compare required cases with Python
         env:
           OPENAIVEC_THEOREM_REPORT: ${{ runner.temp }}/openaivec-theorems.json
           OPENAIVEC_TASK_CONFORMANCE: ${{ runner.temp }}/openaivec-task-conformance.json
           OPENAIVEC_INTEGRATIONS_CONFORMANCE: ${{ runner.temp }}/openaivec-integrations-conformance.json
           OPENAIVEC_EXECUTION_CONFORMANCE: ${{ runner.temp }}/openaivec-execution-conformance.json
+          OPENAIVEC_CONTRACT_CASES: ${{ runner.temp }}/openaivec-contracts.json
         run: |
-          lake --dir formal build OpenAIVec
-          (cd formal && lake env lean -DwarningAsError=true Verify.lean)
-          python formal/render_docs.py "$OPENAIVEC_THEOREM_REPORT"
+          set -euo pipefail
+          (
+            cd formal
+            lake build OpenAIVec Required
+            lake env lean -DwarningAsError=true Verify.lean
+            lake env leanchecker -v OpenAIVec
+          )
+          uv run --frozen python -m formal.check_contracts
+          python formal/render_docs.py "$OPENAIVEC_THEOREM_REPORT" --evidence "$RUNNER_TEMP/verified-contracts.json"
 
-      - name: Install dependencies via uv
-        run: uv sync --frozen --group docs
-
-      - name: Compare Lean cases with Python and check notebook sources
-        env:
-          OPENAIVEC_TASK_CONFORMANCE: ${{ runner.temp }}/openaivec-task-conformance.json
-          OPENAIVEC_INTEGRATIONS_CONFORMANCE: ${{ runner.temp }}/openaivec-integrations-conformance.json
-          OPENAIVEC_EXECUTION_CONFORMANCE: ${{ runner.temp }}/openaivec-execution-conformance.json
-        run: >-
-          uv run --frozen pytest
-          tests/core/test_execution_conformance.py
-          tests/core/test_integrations_conformance.py
-          tests/test_documentation_examples.py
-          tests/test_task_catalog.py::test_lean_task_schema_conformance
+      - name: Save contract evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-contracts
+          path: ${{ runner.temp }}/verified-contracts.json
+          if-no-files-found: error
 
       - name: Build with uv
         run: uv run --frozen mkdocs build --strict -d site

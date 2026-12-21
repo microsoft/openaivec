@@ -12,13 +12,31 @@ Run the proof audit and generate the page locally with the version pinned in
 your path, run these commands from the repository root:
 
 ```bash
-lake --dir formal build
-OPENAIVEC_THEOREM_REPORT="$PWD/formal/.lake/theorems.json" \
-  sh -c 'cd formal && lake env lean -DwarningAsError=true Verify.lean'
-python3 formal/render_docs.py formal/.lake/theorems.json
+set -euo pipefail
 uv sync --frozen --group docs
+export OPENAIVEC_THEOREM_REPORT="$PWD/formal/.lake/theorems.json"
+export OPENAIVEC_EXECUTION_CONFORMANCE="$PWD/formal/.lake/execution.json"
+export OPENAIVEC_INTEGRATIONS_CONFORMANCE="$PWD/formal/.lake/integrations.json"
+export OPENAIVEC_TASK_CONFORMANCE="$PWD/formal/.lake/tasks.json"
+export OPENAIVEC_CONTRACT_CASES="$PWD/formal/.lake/cases.json"
+(
+  cd formal
+  lake build OpenAIVec Required
+  lake env lean -DwarningAsError=true Verify.lean
+  lake env leanchecker -v OpenAIVec
+)
+uv run --frozen python -m formal.check_contracts
+python3 formal/render_docs.py "$OPENAIVEC_THEOREM_REPORT" --evidence formal/.lake/verified-contracts.json
 uv run --frozen mkdocs build --strict -d site
 ```
+
+[Required.lean](Required.lean) and [Verify.lean](Verify.lean) pin critical theorem
+types, declaration kinds and defining modules. Review the meaning of the referenced
+definitions separately. [requirements.json](requirements.json) connects each
+implementation comparison to its issue, checked statements, source, pytest node
+and expected case IDs. The docs job rejects skipped tests and missing cases.
+It publishes the outcomes and revision in the `verified-contracts` artifact.
+The regular pytest suite skips generated comparisons when fixtures are absent.
 
 [`Verify.lean`](Verify.lean) requires every model module to be imported and
 rejects warnings, additional axioms, and theorems depending on axioms outside
