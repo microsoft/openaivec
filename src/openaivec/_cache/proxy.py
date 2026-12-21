@@ -95,7 +95,7 @@ class BatchCacheBase(Generic[S, T]):
 
     @staticmethod
     def _touch_keys_unlocked(cache: CacheBackend[S, T], keys: list[S]) -> None:
-        """Mark keys as recently used in an ordered cache."""
+        """Touch each distinct key once per result read, in first-occurrence order."""
         unique = BatchCacheBase._unique_in_order(keys)
         if isinstance(cache, DuckDBCacheBackend):
             cache._touch_many_encoded(cast(list[str], unique))
@@ -491,8 +491,8 @@ class BatchCache(BatchCacheBase[S, T], Generic[S, T]):
         try:
             with self.suggester.record(len(items)):
                 results = map_func(items)
-            if len(results) != len(items):
-                raise ValueError("map_func must return a list of results with the same length and order as inputs")
+                if len(results) != len(items):
+                    raise ValueError("map_func must return a list of results with the same length and order as inputs")
             return results
         except Exception as error:
             if not _is_request_size_error(error) or len(items) == 1 or splits >= _MAX_SIZE_SPLITS:
@@ -854,8 +854,8 @@ class AsyncBatchCache(BatchCacheBase[S, T], Generic[S, T]):
         try:
             with self.suggester.record(len(items)):
                 results = await map_func(items)
-            if len(results) != len(items):
-                raise ValueError("map_func must return a list of results with the same length and order as inputs")
+                if len(results) != len(items):
+                    raise ValueError("map_func must return a list of results with the same length and order as inputs")
             return results
         except Exception as error:
             if not _is_request_size_error(error) or len(items) == 1 or splits >= _MAX_SIZE_SPLITS:

@@ -144,7 +144,7 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import tiktoken
-from openai import AsyncOpenAI, OpenAI
+from openai import AsyncOpenAI
 from pydantic import BaseModel
 from pyspark import SparkContext, cloudpickle
 from pyspark.sql import SparkSession
@@ -168,7 +168,7 @@ from openaivec._cache.proxy import DEFAULT_MANAGED_CACHE_SIZE
 from openaivec._embeddings import AsyncBatchEmbeddings, EmbeddingLimits
 from openaivec._fabric import provide_async_fabric_client
 from openaivec._model import EmbeddingsModelName, PreparedTask, ResponsesModelName
-from openaivec._provider import CONTAINER, get_async_client, provide_async_openai_client, provide_openai_client
+from openaivec._provider import CONTAINER, _register_environment_clients, get_async_client
 from openaivec._provider import setup_fabric as _setup_fabric
 from openaivec._responses import AsyncBatchResponses
 from openaivec._retry import RetryPolicy
@@ -223,18 +223,59 @@ class _PartitionClient:
             await self.client.close()
 
 
-def _clear_fabric_setup() -> None:
+@dataclass(frozen=True, repr=False)
+class _SparkCredentials:
+    """Keep track of setup overrides separately from the ambient identity."""
+
+    worker: dict[str, str]
+    values: dict[str, str]
+    driver_before: dict[str, str | None]
+    worker_before: dict[str, str | None]
+
+    def release(self) -> None:
+        for name, written in self.values.items():
+            # Leave edits made by the application since setup alone.
+            if os.environ.get(name) == written:
+                previous = self.driver_before[name]
+                if previous is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = previous
+            if self.worker.get(name) == written:
+                # An absent override would allow a worker's inherited value through.
+                self.worker[name] = self.worker_before[name] or ""
+
+
+def _release_spark_credentials() -> None:
+    if CONTAINER.is_registered(_SparkCredentials):
+        CONTAINER.resolve(_SparkCredentials).release()
+        CONTAINER.unregister(_SparkCredentials)
+
+
+def _setup_environment(
+    spark: SparkSession, values: dict[str, str], responses_model_name: str | None, embeddings_model_name: str | None
+) -> None:
+    worker = spark.sparkContext.environment
+    _release_spark_credentials()
     if CONTAINER.is_registered(_FabricSparkConfig):
         CONTAINER.unregister(_FabricSparkConfig)
-        CONTAINER.register(OpenAI, provide_openai_client)
-        CONTAINER.register(AsyncOpenAI, provide_async_openai_client)
-
-
-def _clear_provider_credentials(sc: SparkContext, *names: str) -> None:
-    """Remove driver credentials and mask inherited values in Spark Python workers."""
-    for name in names:
-        os.environ.pop(name, None)
-        sc.environment[name] = ""
+    CONTAINER.register(SparkSession, lambda: spark)
+    CONTAINER.register(SparkContext, lambda: CONTAINER.resolve(SparkSession).sparkContext)
+    for name in ("OPENAI_API_KEY", "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_BASE_URL"):
+        if name not in values:
+            os.environ.pop(name, None)
+            worker[name] = ""
+    overrides = _SparkCredentials(
+        worker, values, {name: os.environ.get(name) for name in values}, {name: worker.get(name) for name in values}
+    )
+    os.environ.update(values)
+    worker.update(values)
+    CONTAINER.register_instance(_SparkCredentials, overrides)
+    _register_environment_clients()
+    if responses_model_name:
+        CONTAINER.register(ResponsesModelName, lambda: ResponsesModelName(responses_model_name))
+    if embeddings_model_name:
+        CONTAINER.register(EmbeddingsModelName, lambda: EmbeddingsModelName(embeddings_model_name))
 
 
 def setup_fabric(
@@ -279,6 +320,7 @@ def setup_fabric(
         embeddings_model=embeddings_model_name,
         api_version=api_version,
     )
+    _release_spark_credentials()
     CONTAINER.register(SparkSession, lambda: spark)
     CONTAINER.register(SparkContext, lambda: CONTAINER.resolve(SparkSession).sparkContext)
     CONTAINER.register(_FabricSparkConfig, lambda: _FabricSparkConfig(api_version=api_version))
@@ -316,23 +358,7 @@ def setup(
         ```
     """
 
-    _clear_fabric_setup()
-    CONTAINER.register(SparkSession, lambda: spark)
-    CONTAINER.register(SparkContext, lambda: CONTAINER.resolve(SparkSession).sparkContext)
-
-    sc = CONTAINER.resolve(SparkContext)
-    _clear_provider_credentials(sc, "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_BASE_URL")
-    sc.environment["OPENAI_API_KEY"] = api_key
-
-    os.environ["OPENAI_API_KEY"] = api_key
-
-    if responses_model_name:
-        CONTAINER.register(ResponsesModelName, lambda: ResponsesModelName(responses_model_name))
-
-    if embeddings_model_name:
-        CONTAINER.register(EmbeddingsModelName, lambda: EmbeddingsModelName(embeddings_model_name))
-
-    CONTAINER.clear_singletons()
+    _setup_environment(spark, {"OPENAI_API_KEY": api_key}, responses_model_name, embeddings_model_name)
 
 
 def setup_azure(
@@ -383,31 +409,10 @@ def setup_azure(
     if base_url is None:
         raise ValueError("base_url is required")
 
-    _clear_fabric_setup()
-    CONTAINER.register(SparkSession, lambda: spark)
-    CONTAINER.register(SparkContext, lambda: CONTAINER.resolve(SparkSession).sparkContext)
-
-    sc = CONTAINER.resolve(SparkContext)
-    _clear_provider_credentials(sc, "OPENAI_API_KEY")
+    values = {"AZURE_OPENAI_BASE_URL": base_url}
     if api_key:
-        sc.environment["AZURE_OPENAI_API_KEY"] = api_key
-    else:
-        _clear_provider_credentials(sc, "AZURE_OPENAI_API_KEY")
-    sc.environment["AZURE_OPENAI_BASE_URL"] = base_url
-
-    if api_key:
-        os.environ["AZURE_OPENAI_API_KEY"] = api_key
-    else:
-        os.environ.pop("AZURE_OPENAI_API_KEY", None)
-    os.environ["AZURE_OPENAI_BASE_URL"] = base_url
-
-    if responses_model_name:
-        CONTAINER.register(ResponsesModelName, lambda: ResponsesModelName(responses_model_name))
-
-    if embeddings_model_name:
-        CONTAINER.register(EmbeddingsModelName, lambda: EmbeddingsModelName(embeddings_model_name))
-
-    CONTAINER.clear_singletons()
+        values["AZURE_OPENAI_API_KEY"] = api_key
+    _setup_environment(spark, values, responses_model_name, embeddings_model_name)
 
 
 def setup_entra_id(
@@ -424,7 +429,7 @@ def setup_entra_id(
     """Setup Entra ID (Service Principal) authentication for Spark environment.
 
     Configures Azure OpenAI with Service Principal credentials using
-    ``DefaultAzureCredential`` (via ``EnvironmentCredential``).
+    ``ClientSecretCredential``.
     Propagates credentials to both the local process and Spark executors
     via ``sc.environment``.
 
@@ -505,31 +510,17 @@ def setup_entra_id(
                 "Verify the secret exists and has a non-empty value."
             )
 
-    _clear_fabric_setup()
-    CONTAINER.register(SparkSession, lambda: spark)
-    CONTAINER.register(SparkContext, lambda: CONTAINER.resolve(SparkSession).sparkContext)
-
-    sc = CONTAINER.resolve(SparkContext)
-
-    _clear_provider_credentials(sc, "OPENAI_API_KEY", "AZURE_OPENAI_API_KEY")
-
-    sc.environment["AZURE_OPENAI_BASE_URL"] = base_url
-    sc.environment["AZURE_TENANT_ID"] = tenant_id
-    sc.environment["AZURE_CLIENT_ID"] = client_id
-    sc.environment["AZURE_CLIENT_SECRET"] = client_secret
-
-    os.environ["AZURE_OPENAI_BASE_URL"] = base_url
-    os.environ["AZURE_TENANT_ID"] = tenant_id
-    os.environ["AZURE_CLIENT_ID"] = client_id
-    os.environ["AZURE_CLIENT_SECRET"] = client_secret
-
-    if responses_model_name:
-        CONTAINER.register(ResponsesModelName, lambda: ResponsesModelName(responses_model_name))
-
-    if embeddings_model_name:
-        CONTAINER.register(EmbeddingsModelName, lambda: EmbeddingsModelName(embeddings_model_name))
-
-    CONTAINER.clear_singletons()
+    _setup_environment(
+        spark,
+        {
+            "AZURE_OPENAI_BASE_URL": base_url,
+            "AZURE_TENANT_ID": tenant_id,
+            "AZURE_CLIENT_ID": client_id,
+            "AZURE_CLIENT_SECRET": client_secret,
+        },
+        responses_model_name,
+        embeddings_model_name,
+    )
 
 
 def _python_type_to_spark(python_type):

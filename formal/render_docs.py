@@ -64,6 +64,17 @@ def _render(report: Path, evidence: Path | None = None) -> str:
         lines.extend(["## Implementation comparisons", ""])
         if results["revision"]:
             lines.extend([f"Verified revision `{results['revision']}`", ""])
+        lines.extend(
+            [
+                "### AUDIT · [#280](https://github.com/microsoft/openaivec/issues/280)",
+                "",
+                f"[Statement checks]({REPOSITORY}/formal/Required.lean) reject a weaker type, a missing theorem, "
+                "a definition in place of a theorem and a declaration from the wrong module. "
+                f"The [comparison job]({REPOSITORY}/formal/check_contracts.py) checks the required pytest nodes "
+                "and case IDs. The counts below refer to executable examples. They do not measure proof coverage.",
+                "",
+            ]
+        )
         for item in results["requirements"]:
             node = item["test"]
             if node not in results["passed"] or sorted(results["observed"][node]) != sorted(item["cases"]):
@@ -75,6 +86,8 @@ def _render(report: Path, evidence: Path | None = None) -> str:
                     f"### {item['id']} · [#{issue}]({url})",
                     "",
                     f"Compared {len(item['cases'])} cases in [`{node}`]({REPOSITORY}/{node.split('::')[0]}).",
+                    "",
+                    "Implementation in " + ", ".join(f"[`{p}`]({REPOSITORY}/{p})" for p in item["implementation"]),
                     "",
                     *(
                         f"- [`{name}`]({REPOSITORY}/formal/{checked[name].replace('.', '/')}.lean)"

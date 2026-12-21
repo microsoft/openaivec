@@ -10,7 +10,16 @@ workers. An Azure setup without an API key also masks any inherited Azure API
 key, allowing Entra ID authentication. The worker environment uses empty
 values to override credentials that a running executor JVM may have inherited;
 restart Spark if the executor JVM itself must forget previously configured
-secrets. Recreate UDFs after switching if their model/deployment names change.
+secrets.
+
+Use setup calls sequentially and register fresh UDFs after switching. Spark
+setup replaces previously registered clients, including explicit driver
+clients, without closing them. Keep a reference to close any clients you own.
+An invocation closes a Fabric client it created and leaves configured clients
+open. When switching away from `setup_entra_id`, OpenAIVec restores the prior
+identity where its own overrides are still in place. A keyless Azure setup
+can therefore use an ambient service principal. Driver and worker environments
+must provide equivalent credentials for the same route to be selected.
 
 ## Concurrency and Cache Scope
 

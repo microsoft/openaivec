@@ -40,8 +40,11 @@ later chunk fails.
 
 A positive `batch_size` sets the maximum number of keys in a cache chunk.
 `batch_size=None` lets the timing-based suggester adapt the size, targeting 30 to
-60 seconds per measured batch. A nonpositive setting groups all remaining owned
-keys in one cache chunk. Endpoint request limits and size-error recovery can split
+60 seconds per measured batch. Only successful measurements with the expected
+result count contribute to the estimate. `min_batch_size` is a floor for the
+next adaptive target. A short tail or size recovery can still issue smaller
+requests. A nonpositive setting groups all remaining owned keys in one cache
+chunk. Endpoint request limits and size-error recovery can split
 any of these chunks. For prediction failures with HTTP 413 or a recognized
 context or request-size error, the cache bisects the chunk, preserves order,
 and lowers the next adaptive size. Upload and deletion failures propagate without
@@ -64,7 +67,9 @@ Progress bars require `show_progress=True` and a kernel-backed notebook.
 Cache backends may provide bulk reads, writes, and recency updates, with per-key
 operations as the fallback. Bulk reads retain cached `None` and leave recency
 unchanged until results are consumed. Optional retention limits evict the
-least recently used entries after the last active call exits.
+least recently used entries after the last active call exits. Each successful
+map touches each distinct key once in first-occurrence order. For example,
+`[1, 2, 1]` returns three results and retains key `2` at capacity one.
 `DuckDBCacheBackend` supports reuse across successive processes or sessions through a DuckDB
 file, with typed keys and serialized values. Open only cache data you
 trust. Cache keys do not include the client, model, prompt, schema, or other API

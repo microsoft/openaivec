@@ -12,6 +12,10 @@ import OpenAIVec.Payload
 import OpenAIVec.Alignment
 import OpenAIVec.RetryBudget
 import OpenAIVec.Uploads
+import OpenAIVec.Bounds
+import OpenAIVec.Provider
+import OpenAIVec.Adaptive
+import OpenAIVec.Checkpoint
 import OpenAIVec.Execution
 import OpenAIVec.Integrations
 import OpenAIVec.SchemaTasks
@@ -129,7 +133,10 @@ private def checkOwnership : CommandElabM (Array Name) := do
         (step (step s (.finish token result)) .acquire).owners = [s.next])),
     ← pin `OpenAIVec.Ownership.stale_preserves_slot
       (← `(∀ (s : Slot) (token : Nat) (result : Outcome),
-        token ∉ s.owners → step s (.finish token result) = s))
+        token ∉ s.owners → step s (.finish token result) = s)),
+    ← pin `OpenAIVec.Ownership.wait_does_not_hold_claims
+      (← `(∀ (keys : List Nat) (slots : Nat → Slot) (key : Nat), recovery keys slots = .wait key →
+        ∀ k ∈ keys, (step (slots k) .acquire).next = (slots k).next))
   ]
 
 open OpenAIVec.Payload in
@@ -193,6 +200,72 @@ private def checkUploads : CommandElabM (Array Name) := do
         issued.isSome = true ∧ result = .sizeError ∧ failed = false))
   ]
 
+open OpenAIVec.Bounds in
+private def checkBounds : CommandElabM (Array Name) := do
+  let pin := Required.checkTheorem `OpenAIVec.Bounds
+  return #[
+    ← pin `OpenAIVec.Bounds.check_exact
+      (← `(∀ (lo hi : Option Int) (nullable : Bool) (x : Int), check lo hi nullable (some x) = true ↔
+        OpenAIVec.SchemaTasks.Accepts (.integer lo hi) (.integer x))),
+    ← pin `OpenAIVec.Bounds.reversed_rejected
+      (← `(∀ lo hi : Int, hi < lo → ordered (some lo) (some hi) = false)),
+    ← pin `OpenAIVec.Bounds.tight_interval
+      (← `(∀ (n : Int) (nullable : Bool) (x : Int), check (some n) (some n) nullable (some x) = true ↔ x = n)),
+    ← pin `OpenAIVec.Bounds.null_iff_nullable
+      (← `(∀ (lo hi : Option Int) (nullable : Bool), check lo hi nullable none = nullable))
+  ]
+
+open OpenAIVec.Provider in
+private def checkProvider : CommandElabM (Array Name) := do
+  let pin := Required.checkTheorem `OpenAIVec.Provider
+  return #[
+    ← pin `OpenAIVec.Provider.setup_routes
+      (← `(∀ (s : OpenAIVec.Provider.State) (choice : Setup),
+        driver (setup s choice) = .ok (expected choice s.ambient) ∧
+        worker (setup s choice) = .ok (expected choice s.ambient))),
+    ← pin `OpenAIVec.Provider.cleanup_owned
+      (← `(∀ (s : OpenAIVec.Provider.State) (choice : Setup) (used : Bool),
+        cleanup (setup s choice) used = true ↔ choice = .fabric ∧ used = true))
+  ]
+
+open OpenAIVec.Adaptive in
+private def checkAdaptive : CommandElabM (Array Name) := do
+  let pin := Required.checkTheorem `OpenAIVec.Adaptive
+  return #[
+    ← pin `OpenAIVec.Adaptive.mismatch_excluded
+      (← `(∀ (target minimum count returned ticks : Nat),
+        count ≠ returned → measured target minimum count returned ticks = target)),
+    ← pin `OpenAIVec.Adaptive.reduction_bounds
+      (← `(∀ (target minimum failed : Nat), 0 < minimum → minimum ≤ target →
+        minimum ≤ reduced target minimum failed ∧ reduced target minimum failed ≤ target)),
+    ← pin `OpenAIVec.Adaptive.first_touch_retention
+      (← `(∀ (a b : Nat), a ≠ b → retain 1 [] [a, b, a] = [b])),
+    ← pin `OpenAIVec.Adaptive.split_call_bound
+      (← `(∀ (provider depth count : Nat), 0 < count → (splitTrace provider depth count).1.length ≤ 2 * count - 1)),
+    ← pin `OpenAIVec.Adaptive.target_stays_positive
+      (← `(∀ (minimum target : Nat) (trace : List Observation),
+        0 < minimum → minimum ≤ target → 0 < trace.foldl (update minimum) target))
+  ]
+
+open OpenAIVec.Checkpoint in
+private def checkCheckpoint : CommandElabM (Array Name) := do
+  let pin := Required.checkTheorem `OpenAIVec.Checkpoint
+  return #[
+    ← pin `OpenAIVec.Checkpoint.committed_id_not_repeated
+      (← `(∀ (work : List Nat) (rows : List (Nat × Option String)) (id : Nat) (value : Option String),
+        (id, value) ∈ rows → id ∉ remaining work rows)),
+    ← pin `OpenAIVec.Checkpoint.recovered_progress
+      (← `(∀ (rows batch : List (Nat × Option String)) (cut : Cut),
+        (progress (recover rows batch cut)).completed =
+        rows.length + (if cut = .beforeInsert then 0 else batch.length))),
+    ← pin `OpenAIVec.Checkpoint.publication_complete
+      (← `(∀ (work : List (Nat × String)) (rows source output : Rows), finish work rows source = some output →
+        (∀ id ∈ work.map Prod.fst, id ∈ rows.map Prod.fst) ∧ output.map Prod.fst = source.map Prod.fst)),
+    ← pin `OpenAIVec.Checkpoint.resumed_work_complete
+      (← `(∀ (work : List Nat) (rows : Rows) (result : Nat → Option String),
+        remaining work (rows ++ (remaining work rows).map fun id => (id, result id)) = []))
+  ]
+
 -- Audit every model module and export verified theorem names for the documentation.
 run_cmd do
   let env ← getEnv
@@ -216,6 +289,10 @@ run_cmd do
   required := required ++ (← checkAlignment)
   required := required ++ (← checkRetryBudget)
   required := required ++ (← checkUploads)
+  required := required ++ (← checkBounds)
+  required := required ++ (← checkProvider)
+  required := required ++ (← checkAdaptive)
+  required := required ++ (← checkCheckpoint)
   let allowed := #[`propext, `Classical.choice, `Quot.sound]
   let mut theorems : Array Json := #[]
   for (name, info) in env.constants.toList do
@@ -250,7 +327,11 @@ run_cmd do
         ("PLAN", OpenAIVec.Payload.cases),
         ("ALIGN", OpenAIVec.Alignment.cases),
         ("RETRY", OpenAIVec.RetryBudget.cases),
-        ("UPLOADS", OpenAIVec.Uploads.cases)]),
+        ("UPLOADS", OpenAIVec.Uploads.cases),
+        ("BOUNDS", OpenAIVec.Bounds.cases),
+        ("PROVIDER", OpenAIVec.Provider.cases),
+        ("ADAPT", OpenAIVec.Adaptive.cases),
+        ("CHECKPOINT", OpenAIVec.Checkpoint.cases)]),
       ("OPENAIVEC_TASK_CONFORMANCE", OpenAIVec.SchemaTasks.taskConformance),
       ("OPENAIVEC_EXECUTION_CONFORMANCE", OpenAIVec.Execution.conformanceJson),
       ("OPENAIVEC_INTEGRATIONS_CONFORMANCE", OpenAIVec.Integrations.conformanceJson)] do
