@@ -100,9 +100,9 @@ Administrators and automated environments can preview and install through the
 GitHub CLI:
 
 ```bash
-gh skill preview microsoft/openaivec openaivec-skill@openaivec-skill-v2.0.0
+gh skill preview microsoft/openaivec openaivec-skill@openaivec-skill-v2.0.1
 gh skill install microsoft/openaivec openaivec-skill \
-  --pin openaivec-skill-v2.0.0 \
+  --pin openaivec-skill-v2.0.1 \
   --agent github-copilot \
   --scope project
 ```
@@ -173,13 +173,13 @@ gh skill publish --dry-run
 ```
 
 After updating `metadata.version` in `SKILL.md` and merging to `main`, create a
-matching tag on that exact commit. The following example uses version 2.0.0.
+matching tag on that exact commit. The following example uses version 2.0.1.
 
 ```bash
 git switch main
 git pull --ff-only
-git tag openaivec-skill-v2.0.0
-git push origin openaivec-skill-v2.0.0
+git tag openaivec-skill-v2.0.1
+git push origin openaivec-skill-v2.0.1
 ```
 
 The `Publish Agent Skill` workflow validates the Agent Skills specification,

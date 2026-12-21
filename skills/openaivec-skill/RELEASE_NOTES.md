@@ -1,27 +1,21 @@
-# openaivec-skill 2.0.0 - Python 3.11 and bulk workflow fixes
+# openaivec-skill 2.0.1 - Resume interrupted bulk processing
 
-openaivec-skill is MIT-licensed open source. It helps business users preview and
-approve bulk classification, extraction, summarization, translation, and
-matching before processing documents or table rows.
+openaivec-skill is MIT-licensed open source. This update fixes progress
+reporting and recovery when a bulk run stops partway through a checkpoint.
+It requires Python 3.11 or later.
 
-## Upgrade requirement
+## What changes after an interruption
 
-Version 2.0.0 requires Python 3.11 or later. The readiness check rejects
-Python 3.10, which version 1.3.1 supported. If your workspace still uses Python
-3.10, arrange an approved runtime upgrade before installing 2.0.0.
+- In the same live session, the assistant can recover progress from saved
+  results even if the interruption happened before the counter updated.
+- A resumed run skips completed inputs, including those with a missing
+  prediction. It preserves duplicate rows and the original row order.
+- If the final table already exists after an interruption, the runner checks
+  its contents against the saved results before reporting success.
 
-## Bulk processing fixes
-
-- The bulk runner now follows DuckDB's case-insensitive identifier matching
-  when it validates the temporary source table and required columns. It
-  rejects case variants of the reserved output column `ai_result` and
-  generated table names that collide with existing tables or views.
-- The DuckDB guide now uses one prepared task for the saved schema's
-  instructions and response model, so reloading a reviewed schema keeps them
-  together.
-- The execution guide explains that a checkpoint submits one SQL statement
-  and can make multiple provider requests. The read-only connection example
-  disables both disk spill and automatic extension installation.
+Keep the session open. Review the pilot and approve the remaining work
+before resuming. An unfinished request may already have incurred a charge.
+The helper keeps its working tables in memory, so a process restart loses them.
 
 ## Business-user installation
 
