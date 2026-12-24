@@ -158,7 +158,7 @@
   },
   {
     "title": "Polars execution, async dispatch, and row alignment",
-    "contract": "Local checks precede lazy materialization and failed preprocessing sends nothing. Checked results preserve row positions. A synchronous namespace conflict prevents registration; an asynchronous conflict leaves the synchronous namespace available. The singleton-batch async model bounds active work, stops admission on failure or cancellation, and publishes only after joining active work.",
+    "contract": "Local checks precede lazy materialization and failed preprocessing sends nothing. Checked results preserve row positions. A synchronous namespace conflict on any of DataFrame, LazyFrame, or Series prevents registration. An asynchronous conflict installs only the synchronous namespace unless the warning is raised as an error, in which case nothing is registered. The singleton-batch async model bounds active work, stops admission on failure or cancellation, and publishes only after joining active work.",
     "sources": [
       "docs/api/polars_ext.md"
     ],
@@ -173,6 +173,7 @@
       "OpenAIVec.Polars.append_retains_source",
       "OpenAIVec.Polars.sync_conflict_aborts_registration",
       "OpenAIVec.Polars.async_conflict_keeps_sync_registration",
+      "OpenAIVec.Polars.async_conflict_as_error_leaves_namespaces_unchanged",
       "OpenAIVec.Polars.Async.reachable_bound",
       "OpenAIVec.Polars.Async.issued_prefix_matches_deduplication",
       "OpenAIVec.Polars.Async.stopped_never_sends",
