@@ -37,6 +37,21 @@
     ]
   },
   {
+    "id": "DUCKDB-STRUCT-001",
+    "issue": 316,
+    "proofs": [
+      "OpenAIVec.Integrations.duckdb_default_structured_types"
+    ],
+    "implementation": [
+      "src/openaivec/duckdb_ext/_types.py",
+      "src/openaivec/duckdb_ext/_udfs.py"
+    ],
+    "test": "tests/duckdb_ext/test_udfs.py::test_duckdb_default_structured_types_match_lean",
+    "cases": [
+      "default-scalar-types"
+    ]
+  },
+  {
     "id": "KEYS",
     "issue": 282,
     "proofs": [

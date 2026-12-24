@@ -1,16 +1,20 @@
 import base64
 import json
+from decimal import Decimal
 from types import SimpleNamespace
+from typing import Annotated
 from unittest.mock import AsyncMock, Mock
+from uuid import UUID
 
 import duckdb
 import pyarrow as pa
 import pytest
 from openai import AsyncOpenAI
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, create_model
 
 from openaivec import PreparedTask, duckdb_ext
 from openaivec._provider import CONTAINER
+from openaivec._responses import AsyncBatchResponses
 
 
 class NullableRecord(BaseModel):
@@ -139,3 +143,145 @@ def test_duckdb_mounted_media_uses_verified_bytes_and_cleans_uploads(tmp_path, m
     assert client.responses.parse.call_count == 1
     assert uploads == ([b"first"] if suffix == ".pdf" else [])
     assert client.files.delete.call_count == (1 if suffix == ".pdf" else 0)
+
+
+@pytest.fixture
+def numeric_response(monkeypatch):
+    client = Mock(spec=AsyncOpenAI)
+    resolve = CONTAINER.resolve
+    monkeypatch.setattr(CONTAINER, "resolve", lambda kind: client if kind is AsyncOpenAI else resolve(kind))
+
+    def configure(results):
+        mock = AsyncMock(side_effect=lambda texts: [results[text] for text in texts])
+        monkeypatch.setattr(AsyncBatchResponses, "parse", mock)
+        return mock
+
+    return configure
+
+
+def test_duckdb_default_structured_types_match_lean(contract_cases, numeric_response):
+    model = create_model("Row", signed_id=(int, ...), amount=(Decimal, ...), identifier=(UUID, ...))
+    numeric_response({"missing": None})
+    for case in contract_cases["DUCKDB-STRUCT-001"]:
+        with duckdb.connect() as conn:
+            duckdb_ext.responses_udf(conn, "reply", instructions="extract", response_format=model, model_name="test")
+            result = conn.sql(
+                "SELECT reply(body).signed_id AS signed_id, reply(body).amount AS amount, "
+                "reply(body).identifier AS identifier FROM (VALUES ('missing'), (NULL)) AS inputs(body)"
+            )
+            assert dict(zip(result.columns, map(str, result.types), strict=True)) == case["types"]
+            assert result.fetchall() == [(None, None, None), (None, None, None)]
+
+
+@pytest.mark.parametrize("method_name", ["responses_udf", "parse_udf"])
+@pytest.mark.parametrize(
+    ("annotation", "values", "sql_type"),
+    [
+        (int, [-(2**63), 2**63 - 1], "BIGINT"),
+        (Decimal, [Decimal("0.123456"), Decimal("99999999999999999999.999999999999999999")], "DECIMAL(38,18)"),
+        pytest.param(
+            Decimal,
+            [Decimal("1.23000000000000000000000"), Decimal("12345678901234567890")],
+            "DECIMAL(38,18)",
+            id="mixed-decimal-scales",
+        ),
+        pytest.param(
+            Decimal,
+            [Decimal("1.23" + "0" * 50), Decimal("1.23" + "0" * 100)],
+            "DECIMAL(38,18)",
+            id="long-decimal-coefficients",
+        ),
+        pytest.param(Decimal, [Decimal("0E+100"), Decimal("0E-100")], "DECIMAL(38,18)", id="zero-exponents"),
+        (UUID, [UUID(int=1), UUID(int=2)], "UUID"),
+    ],
+)
+def test_duckdb_structured_udf_preserves_numeric_and_uuid_values(
+    numeric_response, method_name, annotation, values, sql_type
+):
+    model = create_model("Row", value=(annotation, ...))
+    parse = numeric_response({"first": model(value=values[0]), "second": model(value=values[1]), "missing": None})
+    with duckdb.connect() as conn:
+        getattr(duckdb_ext, method_name)(
+            conn, "reply", instructions="extract", response_format=model, model_name="test"
+        )
+        conn.execute("CREATE TABLE inputs(pos INTEGER, body VARCHAR)")
+        conn.executemany("INSERT INTO inputs VALUES (?, ?)", [(0, "first"), (1, None), (2, "second"), (3, "missing")])
+        rows = conn.sql("SELECT reply(body).value AS result FROM inputs ORDER BY pos")
+        assert str(rows.types[0]) == sql_type
+        assert rows.fetchall() == [(values[0],), (None,), (values[1],), (None,)]
+        parse.assert_awaited_once_with(["first", "second", "missing"])
+
+
+@pytest.mark.parametrize("method_name", ["responses_udf", "parse_udf"])
+def test_duckdb_constrained_decimal_nested_and_list_values(numeric_response, method_name):
+    class Detail(BaseModel):
+        amount: Decimal = Field(max_digits=12, decimal_places=4)
+        identifier: UUID
+
+    class Row(BaseModel):
+        detail: Detail | None
+        amounts: list[Annotated[Decimal, Field(max_digits=10, decimal_places=5)] | None]
+        identifiers: list[UUID | None]
+
+    expected = Row(
+        detail=Detail(amount=Decimal("12.3456"), identifier=UUID(int=3)),
+        amounts=[Decimal("0.00001"), None],
+        identifiers=[UUID(int=4), None],
+    )
+    numeric_response(
+        {"test": expected, "nested-null": Row(detail=None, amounts=[None], identifiers=[]), "missing": None}
+    )
+    with duckdb.connect() as conn:
+        getattr(duckdb_ext, method_name)(conn, "reply", instructions="extract", response_format=Row, model_name="test")
+        conn.register("inputs", pa.table({"position": [0, 1, 2, 3], "body": ["test", "nested-null", None, "missing"]}))
+        for filter_sql, expected_rows in (
+            (
+                "",
+                [
+                    (expected.detail.amount, expected.detail.identifier, expected.amounts, expected.identifiers),
+                    (None, None, [None], []),
+                    (None, None, None, None),
+                    (None, None, None, None),
+                ],
+            ),
+            ("WHERE position >= 2", [(None, None, None, None)] * 2),
+        ):
+            result = conn.sql(
+                f"SELECT reply(body).detail.amount, reply(body).detail.identifier, reply(body).amounts, "
+                f"reply(body).identifiers FROM inputs {filter_sql} ORDER BY position"
+            )
+            assert [str(kind) for kind in result.types] == ["DECIMAL(12,4)", "UUID", "DECIMAL(10,5)[]", "UUID[]"]
+            assert result.fetchall() == expected_rows
+
+
+@pytest.mark.parametrize("method_name", ["responses_udf", "parse_udf"])
+@pytest.mark.parametrize(
+    ("annotation", "value", "expected_type"),
+    [
+        (int, 2**63, "BIGINT"),
+        (int, -(2**63) - 1, "BIGINT"),
+        (Decimal, Decimal("1e-19"), "DECIMAL(38,18)"),
+        (Decimal, Decimal("1e20"), "DECIMAL(38,18)"),
+        pytest.param(Decimal, Decimal("1.23000000000000000000001"), "DECIMAL(38,18)", id="nonzero-tail"),
+        pytest.param(Decimal, Decimal("1.23" + "0" * 99 + "1"), "DECIMAL(38,18)", id="long-nonzero-tail"),
+        pytest.param(
+            Annotated[Decimal, Field(decimal_places=4)], Decimal("1e34"), "DECIMAL(38,4)", id="scale-only-overflow"
+        ),
+        pytest.param(
+            Annotated[Decimal, Field(allow_inf_nan=True)], Decimal("Infinity"), "DECIMAL(38,18)", id="infinite"
+        ),
+    ],
+)
+def test_duckdb_structured_udf_rejects_unrepresentable_values(
+    numeric_response, method_name, annotation, value, expected_type
+):
+    detail = create_model("Detail", values=(list[annotation | None], ...))
+    model = create_model("Row", detail=(detail, ...))
+    numeric_response({"test": model(detail=detail(values=[None, value]))})
+    with duckdb.connect() as conn:
+        getattr(duckdb_ext, method_name)(
+            conn, "reply", instructions="extract", response_format=model, model_name="test"
+        )
+        with pytest.raises(duckdb.InvalidInputException) as error:
+            conn.sql("SELECT reply('test')").fetchall()
+        assert "Field detail.values[1]" in str(error.value) and expected_type in str(error.value)

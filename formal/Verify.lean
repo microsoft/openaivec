@@ -269,6 +269,13 @@ private def checkCheckpoint : CommandElabM (Array Name) := do
         remaining work (rows ++ (remaining work rows).map fun id => (id, result id)) = []))
   ]
 
+open OpenAIVec.Integrations in
+private def checkDuckDBStructuredTypes : CommandElabM Name := do
+  Required.checkTheorem `OpenAIVec.Integrations `OpenAIVec.Integrations.duckdb_default_structured_types
+    (← `(scalarType .duckdb .integer = some (.atom "BIGINT") ∧
+      scalarType .duckdb .decimal = some (.atom "DECIMAL(38,18)") ∧
+      scalarType .duckdb .uuid = some (.atom "UUID")))
+
 open OpenAIVec.Integrations.EmbeddingColumns in
 private def checkEmbeddingColumns : CommandElabM (Array Name) := do
   let pin := Required.checkTheorem `OpenAIVec.Integrations
@@ -503,6 +510,7 @@ run_cmd do
   required := required ++ (← checkProvider)
   required := required ++ (← checkAdaptive)
   required := required ++ (← checkCheckpoint)
+  required := required.push (← checkDuckDBStructuredTypes)
   required := required ++ (← checkEmbeddingColumns)
   required := required ++ (← checkSparkLiterals)
   required := required ++ (← checkNumericResults)
@@ -547,6 +555,7 @@ run_cmd do
         ("PROVIDER", OpenAIVec.Provider.cases),
         ("ADAPT", OpenAIVec.Adaptive.cases),
         ("CHECKPOINT", OpenAIVec.Checkpoint.cases),
+        ("DUCKDB-STRUCT-001", OpenAIVec.Integrations.duckdbStructuredTypeCases),
         ("EMBED-COLUMN-001", OpenAIVec.Integrations.EmbeddingColumns.cases),
         ("COSINE", OpenAIVec.NumericResults.Cosine.cases),
         ("SPARK_NUMERIC", OpenAIVec.NumericResults.Spark.cases),

@@ -137,6 +137,18 @@ to the model or tokenizer. An absent parsed response also produces SQL `NULL`.
 Structured outputs are native DuckDB `STRUCT` values. Read fields with
 `my_udf(text).field_name` or expand a stored `STRUCT` column with `parsed.*`.
 
+For structured UDF results, Python `int` fields map to signed 64-bit `BIGINT`
+(previously `INTEGER`). `Decimal` fields use `DECIMAL(precision, scale)` when
+both Pydantic `max_digits` and `decimal_places` are set; if only
+`decimal_places` is set, precision is 38. Otherwise they use `DECIMAL(38,18)`
+(previously DuckDB's default `DECIMAL(18,3)`). A decimal can lose redundant
+fractional zeros but not nonzero digits. A non-finite decimal or a value that
+does not fit exactly in the declared integer or decimal type raises an error
+identifying its field path (for example, `detail.amounts[0]`). Python `UUID`
+fields retain SQL `UUID` values, including in nested structures and lists.
+Existing views or tables built from the former return types may need to be
+recreated to use the wider types. The same numeric types are used by generated DDL.
+
 ## Similarity search and generated DDL
 
 `similarity_search(conn, "documents", "queries", top_k=3)` returns

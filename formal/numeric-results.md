@@ -1,10 +1,11 @@
 # Numeric results and embedding ownership
 
-The issues were reported at
+The original numeric issues were reported at
 [`58a5b54`](https://github.com/microsoft/openaivec/commit/58a5b54ddb1b41930806548838f732c047437e7b).
-This specification covers pandas and Spark cosine similarity, Spark structured
-output, and the direct sync and async embedding APIs. It does not cover
-Polars or DuckDB column materialization ([#296](https://github.com/microsoft/openaivec/issues/296)).
+This specification covers pandas and Spark cosine similarity, Spark and DuckDB
+structured output, and the direct sync and async embedding APIs. It does not
+cover Polars or DuckDB embedding column materialization
+([#296](https://github.com/microsoft/openaivec/issues/296)).
 
 ## COSINE — Rectangular input and row alignment
 
@@ -52,6 +53,26 @@ path identifies the annotation, for example `Row.details[].codes[]`. A
 missing result still produces null fields without changing the types or
 values of the other results.
 
+## DUCKDB-STRUCT-001 — Exact structured values and declared SQL types
+
+For [#316](https://github.com/microsoft/openaivec/issues/316), `responses_udf`
+and `parse_udf` with an explicit Pydantic response model declare `int` as
+signed 64-bit `BIGINT`, `Decimal` as `DECIMAL(38,18)` by default, and `UUID`
+as SQL `UUID`. `decimal_places` sets the decimal scale; when it is present,
+`max_digits` sets the decimal precision if specified. Precision must be 1
+through 38 and scale must be 0 through the precision, inclusive. The same
+types are used in generated DDL, including within structs and lists.
+
+An exact decimal is returned unchanged in value. For example, the same Arrow
+batch accepts `1.23000000000000000000000` beside `12345678901234567890`
+at `DECIMAL(38,18)`; changing the last fractional digit to `1` is rejected.
+Redundant fractional zeros do not make a decimal inexact. Non-finite
+decimals, decimals that cannot be represented exactly, and integers outside
+the signed range raise an error identifying the field path. This includes
+values inside structs and lists. SQL NULL inputs and missing results return
+typed SQL NULLs. A present struct with null fields, a list with null elements,
+and an empty list remain distinct from SQL NULL.
+
 ## EMBEDDING_RESULTS — Writable results with isolated storage
 
 For [#301](https://github.com/microsoft/openaivec/issues/301), every direct
@@ -84,6 +105,12 @@ Generated cases compare those schema and rejection decisions against Python.
 The path in a registration error, nullability, and concrete Arrow values
 are checked by Python tests, not proved by the model.
 
+For DUCKDB-STRUCT-001, Lean checks the three default scalar type declarations
+and generates a fixture that checks the declared SQL types in a registered UDF.
+The model does not check Pydantic decimal constraints, numeric normalization,
+Arrow inference or conversion, DuckDB casts, or field-path errors. Offline SQL
+tests exercise those behaviors with stubbed provider results.
+
 The EMBEDDING_RESULTS model assumes successful provider batches and retention
 of requested cache keys until the next read. The sync and async comparisons
 use a deterministic provider. Buffer ownership, memory use, and dtype are
@@ -99,11 +126,11 @@ checked in Python rather than inferred from the model.
 | NR-04 | Arrow list | Physical representation of a vector column: a fixed-size list has one declared width; a variable-length list uses offsets per row. Rows are never concatenated across those boundaries to create new vectors. | COSINE; `_embedding_series_to_matrix` |
 | NR-05 | zero norm | The Euclidean length of either vector is zero. Its score is undefined and represented by the fixed literal `NaN`. | COSINE; `similarity` |
 | NR-06 | pandas index | Labels, including duplicates, carried unchanged from input rows to output rows. | COSINE; `similarity` |
-| NR-07 | structured output | Spark struct derived from a Pydantic response model, keeping its field names, order, and recursive field types. | SPARK_NUMERIC, SPARK_LITERAL; `_pydantic_to_spark_schema` |
-| NR-08 | signed 64-bit integer | Spark SQL `BIGINT`, written `LongType` in Python; inclusive bounds are `-2**63` and `2**63 - 1`. | SPARK_NUMERIC, SPARK_LITERAL; `SignedLong`, `_python_type_to_spark` |
+| NR-07 | structured output | Spark or DuckDB struct derived from a Pydantic response model, keeping its field names, order, and recursive field types. | SPARK_NUMERIC, SPARK_LITERAL, DUCKDB-STRUCT-001; `_pydantic_to_spark_schema`, `_pydantic_to_struct_type` |
+| NR-08 | signed 64-bit integer | SQL `BIGINT` in Spark and DuckDB, written `LongType` in Spark's Python schema; inclusive bounds are `-2**63` and `2**63 - 1`. | SPARK_NUMERIC, SPARK_LITERAL, DUCKDB-STRUCT-001; `SignedLong`, `_python_type_to_spark`, `_serialize_for_duckdb` |
 | NR-09 | double | A Python `float` stored as Spark SQL `DOUBLE` (`DoubleType`), as distinct from the 32-bit `FloatType` used by embedding arrays. | SPARK_NUMERIC; `_python_type_to_spark` |
-| NR-10 | missing result | No parsed response for a position; each declared field in that struct has a null value. A present struct can also have individual null fields. | SPARK_NUMERIC, SPARK_LITERAL; `responses_udf` |
-| NR-11 | field path | Python field names separated by dots, with a zero-based array index in square brackets at each array boundary. | SPARK_NUMERIC; structured response worker |
+| NR-10 | missing result | No parsed response for a position; Spark fills the declared fields with nulls, while DuckDB returns SQL NULL for the entire struct. A present struct can also have individual null fields. | SPARK_NUMERIC, SPARK_LITERAL, DUCKDB-STRUCT-001; `responses_udf` |
+| NR-11 | field path | Python field names separated by dots, with a zero-based array or list index in square brackets at each array or list boundary. | SPARK_NUMERIC, DUCKDB-STRUCT-001; structured response worker, `_serialize_for_duckdb` |
 | NR-12 | Arrow safety checks | Spark's optional Arrow conversion checks, run after worker validation. They do not determine the range or precision of supported values. | SPARK_NUMERIC; Arrow pandas UDF serializer |
 | NR-13 | writable result | A direct embedding result with its own writable coordinate buffer. An in-place operation writes into that buffer. | EMBEDDING_RESULTS; both `create` methods |
 | NR-14 | cache hit | Reuse of the stored vector for an input key, without a provider request for that key. The stored vector is not a writable result. | EMBEDDING_RESULTS; `BatchCache`, `AsyncBatchCache` |
@@ -116,6 +143,13 @@ checked in Python rather than inferred from the model.
 | NR-21 | exact type | The actual Python class of a choice, not a superclass. In particular, `bool` is not counted as `int` for schema selection. | SPARK_LITERAL; `SparkLiteral.scalar`, `_python_type_to_spark` |
 | NR-22 | registration field path | The response model name followed by dot-separated Python field names. Each `[]` represents an array element annotation, not an index into a result. | SPARK_LITERAL; `_pydantic_to_spark_schema` |
 | NR-23 | UDF registration | Building a Spark UDF and determining its output schema, before transporting the response model or requesting any result. | SPARK_LITERAL; `responses_udf` |
+| NR-24 | decimal precision | Maximum number of digits in the stored integer coefficient of `DECIMAL(p,s)`, excluding its sign. This is `p`. | DUCKDB-STRUCT-001; `max_digits`, `_decimal_type` |
+| NR-25 | decimal scale | Number of fractional digits in `DECIMAL(p,s)`. This is `s`; the stored coefficient is multiplied by `10**(-s)`. | DUCKDB-STRUCT-001; `decimal_places`, `_decimal_type` |
+| NR-26 | exact decimal | A finite value equal to an integer coefficient times `10**(-s)` where the magnitude of the coefficient is less than `10**p`. Exactness does not depend on redundant fractional zeros. | DUCKDB-STRUCT-001; `_serialize_for_duckdb` |
+| NR-27 | UUID | A 128-bit identifier. Its canonical text is the Arrow transport value, not the declared SQL type, which remains `UUID`. | DUCKDB-STRUCT-001; `_serialize_for_duckdb` |
+| NR-28 | SQL NULL | An absent SQL value of the declared type, distinct from a present struct or list with null fields or elements. | DUCKDB-STRUCT-001; `responses_udf`, `parse_udf` |
+| NR-29 | Arrow batch | A group of input rows handled together by one Arrow UDF callback. It is not necessarily one provider batch. | DUCKDB-STRUCT-001; `responses_udf` |
+| NR-30 | generated DDL | A `CREATE TABLE` statement with types derived from a Pydantic model. It declares the same field types but does not apply the UDF's runtime value checks to SQL inserts. | DUCKDB-STRUCT-001; `pydantic_to_duckdb_ddl` |
 
 Code spellings, issue titles, storage type names (`int8`, `float32`) and API
 names are fixed literals. Plurals and compound phrases such as "zero-vector

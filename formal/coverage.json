@@ -132,7 +132,7 @@
   },
   {
     "title": "DuckDB registration, sampling, and similarity",
-    "contract": "A nullable Arrow batch returns values to their original positions. Inference samples present rows up to its bound. Similarity ranks are per query position, with descending score order for ordered, non-null scores. The model also covers quoted identifiers and declared SQL struct fields.",
+    "contract": "A nullable Arrow batch returns values to their original positions. Inference samples present rows up to its bound. Similarity ranks are per query position, with descending score order for ordered, non-null scores. The model covers quoted identifiers, declared SQL struct field order, and default integer, decimal, and UUID field types. Python tests check exact value conversion and rejection.",
     "sources": [
       "docs/api/duckdb_ext.md",
       "docs/examples/duckdb.ipynb",
@@ -149,7 +149,8 @@
       "OpenAIVec.Integrations.DuckDB.duplicate_query_text_has_independent_ranks",
       "OpenAIVec.Integrations.DuckDB.quoted_identifier_round_trip",
       "OpenAIVec.Integrations.parse_runs_inference_only_for_complete_implicit_request",
-      "OpenAIVec.Integrations.mapped_struct_fields_preserve_order"
+      "OpenAIVec.Integrations.mapped_struct_fields_preserve_order",
+      "OpenAIVec.Integrations.duckdb_default_structured_types"
     ],
     "evidence": [
       "tests/duckdb_ext",
