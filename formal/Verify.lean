@@ -18,6 +18,7 @@ import OpenAIVec.Adaptive
 import OpenAIVec.Checkpoint
 import OpenAIVec.Execution
 import OpenAIVec.Integrations
+import OpenAIVec.Polars
 import OpenAIVec.SchemaTasks
 import OpenAIVec.Workflow
 
@@ -266,6 +267,76 @@ private def checkCheckpoint : CommandElabM (Array Name) := do
         remaining work (rows ++ (remaining work rows).map fun id => (id, result id)) = []))
   ]
 
+open OpenAIVec.Polars in
+private def checkPolars : CommandElabM (Array Name) := do
+  let pin := Required.checkTheorem `OpenAIVec.Polars
+  return #[
+    ← pin `OpenAIVec.Polars.rejects_local_before_collect
+      (← `(∀ (request : Request) (source : Option Frame) (core : List String → CoreReply)
+        (convert : Json → Except Failure Json) (error : Failure), localError request = some error →
+        run request source core convert = ⟨0, [], .error error⟩)),
+    ← pin `OpenAIVec.Polars.lazy_collects_once
+      (← `(∀ (request : Request) (source : Option Frame) (core : List String → CoreReply)
+        (convert : Json → Except Failure Json), request.deferred = true → localError request = none →
+        (run request source core convert).collects = 1)),
+    ← pin `OpenAIVec.Polars.rejected_preprocessing_sends_nothing
+      (← `(∀ (request : Request) (source : Option Frame) (core : List String → CoreReply)
+        (convert : Json → Except Failure Json) (collects : Nat) (error : Failure),
+        prepare request source = (collects, .error error) →
+        run request source core convert = ⟨collects, [], .error error⟩)),
+    ← pin `OpenAIVec.Polars.exact_column_checks
+      (← `(∀ (request : Request) (frame : Frame), checkColumns request frame = .ok frame ↔
+        request.column ∈ frame.columns ∧ request.output ∉ frame.columns ∧
+        (frame.dtype = .string ∨ frame.dtype = .null))),
+    ← pin `OpenAIVec.Polars.exact_scatter_at_position
+      (← `(∀ (rows : List Row) (lookup : String → Option Json) (index : Nat),
+        (scatter rows (OpenAIVec.Execution.restoreOrder lookup (present rows))).bind (·[index]?) =
+        rows[index]?.map (fun row => (row, row.2.bind lookup)))),
+    ← pin `OpenAIVec.Polars.no_texts_skip_core
+      (← `(∀ (request : Request) (source : Option Frame) (frame : Frame) (core : List String → CoreReply)
+        (convert : Json → Except Failure Json) (collects : Nat),
+        prepare request source = (collects, .ok frame) → present frame.rows = [] →
+        run request source core convert =
+          ⟨collects, [], .ok ⟨frame.columns ++ [request.output], frame.rows.map fun row => (row, none)⟩⟩)),
+    ← pin `OpenAIVec.Polars.singleton_first_fresh
+      (← `(∀ (seen : List String) (key : String) (rest : List String), key ∉ seen →
+        singletonBatches seen (key :: rest) = [key] :: singletonBatches (key :: seen) rest)),
+    ← pin `OpenAIVec.Polars.singleton_skips_seen
+      (← `(∀ (seen : List String) (key : String) (rest : List String), key ∈ seen →
+        singletonBatches seen (key :: rest) = singletonBatches seen rest)),
+    ← pin `OpenAIVec.Polars.singleton_work_is_ordered_unique
+      (← `(∀ inputs : List String, (singletonBatches [] inputs).flatten.Nodup ∧
+        (singletonBatches [] inputs).flatten.Sublist inputs ∧
+        ∀ key, key ∈ (singletonBatches [] inputs).flatten ↔ key ∈ inputs)),
+    ← pin `OpenAIVec.Polars.count_mismatch_never_appends
+      (← `(∀ (request : Request) (frame : Frame) (convert : Json → Except Failure Json)
+        (values : List (Option Json)), values.length ≠ (present frame.rows).length →
+        finish request frame convert values = .error .count)),
+    ← pin `OpenAIVec.Polars.scatter_accepts_exact_count
+      (← `(∀ (rows : List Row) (values : List (Option Json)),
+        (scatter rows values).isSome = true ↔ values.length = (present rows).length)),
+    ← pin `OpenAIVec.Polars.conversion_failure_never_appends
+      (← `(∀ (request : Request) (frame : Frame) (convert : Json → Except Failure Json)
+        (values : List (Option Json)) (error : Failure), values.length = (present frame.rows).length →
+        values.mapM (fun value => value.mapM convert) = .error error →
+        finish request frame convert values = .error error)),
+    ← pin `OpenAIVec.Polars.no_partial_result_on_core_error
+      (← `(∀ (request : Request) (source : Option Frame) (frame : Frame) (core : List String → CoreReply)
+        (convert : Json → Except Failure Json) (collects : Nat),
+        prepare request source = (collects, .ok frame) → present frame.rows ≠ [] →
+        ∀ error : Failure, (core (present frame.rows)).results = .error error →
+        run request source core convert = ⟨collects, (core (present frame.rows)).sent, .error error⟩)),
+    ← pin `OpenAIVec.Polars.append_retains_source
+      (← `(∀ (request : Request) (frame : Frame) (convert : Json → Except Failure Json)
+        (values : List (Option Json)) (output : Output), finish request frame convert values = .ok output →
+        output.columns = frame.columns ++ [request.output] ∧ output.rows.map Prod.fst = frame.rows)),
+    ← pin `OpenAIVec.Polars.namespace_collision_leaves_both_unchanged
+      (← `(∀ dataFrameTaken lazyFrameTaken : Bool, (dataFrameTaken || lazyFrameTaken) = true →
+        register dataFrameTaken lazyFrameTaken = ((dataFrameTaken, lazyFrameTaken), some .namespaceTaken))),
+    ← pin `OpenAIVec.Polars.free_namespaces_install_together
+      (← `(register false false = ((true, true), none)))
+  ]
+
 -- Audit every model module and export verified theorem names for the documentation.
 run_cmd do
   let env ← getEnv
@@ -293,6 +364,7 @@ run_cmd do
   required := required ++ (← checkProvider)
   required := required ++ (← checkAdaptive)
   required := required ++ (← checkCheckpoint)
+  required := required ++ (← checkPolars)
   let allowed := #[`propext, `Classical.choice, `Quot.sound]
   let mut theorems : Array Json := #[]
   for (name, info) in env.constants.toList do
@@ -315,7 +387,7 @@ run_cmd do
   if let some path ← liftIO (IO.getEnv "OPENAIVEC_THEOREM_REPORT") then
     liftIO (IO.FS.writeFile path (Json.arr theorems).compress)
   for (envName, conformance) in [
-      ("OPENAIVEC_CONTRACT_CASES", Json.mkObj [
+      ("OPENAIVEC_CONTRACT_CASES", Json.mkObj ([
         ("ROWS", OpenAIVec.Rows.cases),
         ("SIMILARITY", OpenAIVec.Similarity.cases),
         ("KEYS", OpenAIVec.TypedKeys.cases),
@@ -331,7 +403,7 @@ run_cmd do
         ("BOUNDS", OpenAIVec.Bounds.cases),
         ("PROVIDER", OpenAIVec.Provider.cases),
         ("ADAPT", OpenAIVec.Adaptive.cases),
-        ("CHECKPOINT", OpenAIVec.Checkpoint.cases)]),
+        ("CHECKPOINT", OpenAIVec.Checkpoint.cases)] ++ OpenAIVec.Polars.cases)),
       ("OPENAIVEC_TASK_CONFORMANCE", OpenAIVec.SchemaTasks.taskConformance),
       ("OPENAIVEC_EXECUTION_CONFORMANCE", OpenAIVec.Execution.conformanceJson),
       ("OPENAIVEC_INTEGRATIONS_CONFORMANCE", OpenAIVec.Integrations.conformanceJson)] do

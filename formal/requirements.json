@@ -359,5 +359,84 @@
       "cp-pilot",
       "cp-final"
     ]
+  },
+  {
+    "id": "POLARS-001",
+    "issue": 294,
+    "proofs": [
+      "OpenAIVec.Polars.rejects_local_before_collect",
+      "OpenAIVec.Polars.lazy_collects_once",
+      "OpenAIVec.Polars.rejected_preprocessing_sends_nothing",
+      "OpenAIVec.Polars.append_retains_source"
+    ],
+    "implementation": ["src/openaivec/polars_ext.py"],
+    "test": "tests/test_polars.py::test_lazy_execution_boundary_against_lean",
+    "cases": ["lazy-filter", "lazy-invalid-plan", "lazy-local-rejection"]
+  },
+  {
+    "id": "POLARS-002",
+    "issue": 294,
+    "proofs": [
+      "OpenAIVec.Polars.exact_scatter_at_position",
+      "OpenAIVec.Polars.no_texts_skip_core"
+    ],
+    "implementation": ["src/openaivec/polars_ext.py", "src/openaivec/_embeddings.py"],
+    "test": "tests/test_polars.py::test_missing_values_against_lean",
+    "cases": ["zero-rows", "all-null", "literal-strings", "embedding-empty"]
+  },
+  {
+    "id": "POLARS-003",
+    "issue": 294,
+    "proofs": [
+      "OpenAIVec.Polars.exact_column_checks",
+      "OpenAIVec.Polars.rejects_local_before_collect"
+    ],
+    "implementation": ["src/openaivec/polars_ext.py"],
+    "test": "tests/test_polars.py::test_column_checks_against_lean",
+    "cases": ["missing-column", "output-collision", "bad-dtype", "bad-format", "structured-null"]
+  },
+  {
+    "id": "POLARS-004",
+    "issue": 294,
+    "proofs": [
+      "OpenAIVec.Polars.singleton_first_fresh",
+      "OpenAIVec.Polars.singleton_skips_seen",
+      "OpenAIVec.Polars.singleton_work_is_ordered_unique"
+    ],
+    "implementation": ["src/openaivec/polars_ext.py", "src/openaivec/_cache/proxy.py"],
+    "test": "tests/test_polars.py::test_ordered_batching_against_lean",
+    "cases": ["responses-order", "task-order", "embeddings-order"]
+  },
+  {
+    "id": "POLARS-005",
+    "issue": 294,
+    "proofs": [
+      "OpenAIVec.Polars.count_mismatch_never_appends",
+      "OpenAIVec.Polars.scatter_accepts_exact_count",
+      "OpenAIVec.Polars.conversion_failure_never_appends",
+      "OpenAIVec.Polars.no_partial_result_on_core_error",
+      "OpenAIVec.Polars.append_retains_source"
+    ],
+    "implementation": ["src/openaivec/polars_ext.py", "src/openaivec/_responses.py"],
+    "test": "tests/test_polars.py::test_failures_against_lean",
+    "cases": [
+      "short-core-results",
+      "long-core-results",
+      "response-id-failure",
+      "transport-failure",
+      "conversion-failure",
+      "no-parsed-response"
+    ]
+  },
+  {
+    "id": "POLARS-006",
+    "issue": 294,
+    "proofs": [
+      "OpenAIVec.Polars.namespace_collision_leaves_both_unchanged",
+      "OpenAIVec.Polars.free_namespaces_install_together"
+    ],
+    "implementation": ["src/openaivec/polars_ext.py", "pyproject.toml"],
+    "test": "tests/test_polars.py::test_namespace_registration_against_lean",
+    "cases": ["namespace-eager-taken", "namespace-lazy-taken", "namespace-free"]
   }
 ]

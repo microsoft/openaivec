@@ -139,6 +139,28 @@
     ]
   },
   {
+    "title": "Polars execution, row alignment, and namespace registration",
+    "contract": "Local argument checks precede lazy materialization. Failed preprocessing does not send requests. Empty input and wrong result counts are distinct outcomes. Checked results preserve row positions, and singleton work follows first occurrences. A namespace conflict leaves both registrations unchanged.",
+    "sources": [
+      "docs/api/polars_ext.md"
+    ],
+    "proofs": [
+      "OpenAIVec.Polars.lazy_collects_once",
+      "OpenAIVec.Polars.rejected_preprocessing_sends_nothing",
+      "OpenAIVec.Polars.no_texts_skip_core",
+      "OpenAIVec.Polars.exact_column_checks",
+      "OpenAIVec.Polars.exact_scatter_at_position",
+      "OpenAIVec.Polars.singleton_work_is_ordered_unique",
+      "OpenAIVec.Polars.count_mismatch_never_appends",
+      "OpenAIVec.Polars.append_retains_source",
+      "OpenAIVec.Polars.namespace_collision_leaves_both_unchanged"
+    ],
+    "evidence": [
+      "tests/test_polars.py",
+      "tests/test_dependencies.py"
+    ]
+  },
+  {
     "title": "Spark partition isolation",
     "contract": "Each partition invocation has its own cache and concurrency bound. Structured results retain the declared Arrow columns when every result is missing. Captured client ownership governs cleanup.",
     "sources": [

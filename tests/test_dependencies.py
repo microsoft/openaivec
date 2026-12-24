@@ -1,4 +1,7 @@
 from importlib.metadata import metadata, requires
+from subprocess import run
+from sys import executable
+from textwrap import dedent
 
 import pytest
 from packaging.requirements import Requirement
@@ -24,8 +27,31 @@ def test_runtime_imports_have_direct_dependencies():
 
     assert {"httpx", "numpy", "pydantic", "typing-extensions"} <= dependencies.keys()
     assert not dependencies["pydantic"].specifier.contains("1.10.0")
+    assert "polars" not in dependencies
     assert "pyspark" not in dependencies
     assert "synapseml" not in dependencies
+
+
+def test_base_package_imports_without_polars():
+    run(
+        [
+            executable,
+            "-c",
+            dedent("""\
+                import sys
+
+                class WithoutPolars:
+                    def find_spec(self, fullname, path=None, target=None):
+                        if fullname.split(".")[0] == "polars":
+                            raise AssertionError("Base import tried to load Polars")
+
+                sys.meta_path.insert(0, WithoutPolars())
+                import openaivec
+                assert "openaivec.polars_ext" not in sys.modules
+                """),
+        ],
+        check=True,
+    )
 
 
 def test_aiohttp_dependency_excludes_missing_timeout_exceptions():

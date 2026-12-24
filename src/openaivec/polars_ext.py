@@ -1,0 +1,317 @@
+"""Register synchronous ``.ai`` operations on Polars DataFrame and LazyFrame."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from inspect import getattr_static
+from types import UnionType
+from typing import Annotated, Any, Literal, TypeVar, Union, get_args, get_origin
+
+import numpy as np
+import polars as pl
+from numpy.typing import NDArray
+from polars.datatypes import DataTypeClass
+from pydantic import BaseModel
+
+from openaivec._cache import BatchCache
+from openaivec._cache.proxy import DEFAULT_MANAGED_CACHE_SIZE
+from openaivec._embeddings import BatchEmbeddings, EmbeddingLimits
+from openaivec._model import PreparedTask
+from openaivec._payload import _request_options
+from openaivec._provider import get_client, get_embeddings_model, get_responses_model
+from openaivec._responses import BatchResponses
+from openaivec._retry import RetryPolicy
+
+__all__ = []
+
+_Response = TypeVar("_Response", bound=str | BaseModel)
+_Result = TypeVar("_Result")
+
+
+def _struct_dtype(model: type[BaseModel], parents: frozenset[type[BaseModel]]) -> pl.Struct:
+    if model in parents:
+        raise TypeError(f"Polars cannot use recursive response model {model.__name__}")
+    model.model_rebuild()
+    parents = parents | {model}
+    fields = []
+    for name, field in model.model_fields.items():
+        path = f"{model.__name__}.{name}"
+        if field.exclude or getattr(field, "exclude_if", None) is not None:
+            raise TypeError(f"Polars cannot use excluded field {path}")
+        fields.append(pl.Field(name, _field_dtype(field.annotation, parents, path)))
+    return pl.Struct(fields)
+
+
+def _field_dtype(annotation: object, parents: frozenset[type[BaseModel]], path: str) -> pl.DataType:
+    origin, args = get_origin(annotation), get_args(annotation)
+    if origin is Annotated:
+        return _field_dtype(args[0], parents, path)
+    if origin in (Union, UnionType) and len(args) == 2 and type(None) in args:
+        return _field_dtype(next(arg for arg in args if arg is not type(None)), parents, path)
+    if origin is list and len(args) == 1:
+        return pl.List(_field_dtype(args[0], parents, path))
+    if annotation is str or (origin is Literal and args and all(isinstance(arg, str) for arg in args)):
+        return pl.String()
+    if annotation is bool:
+        return pl.Boolean()
+    if annotation is int:
+        return pl.Int64()
+    if annotation is float:
+        return pl.Float64()
+    if isinstance(annotation, type) and annotation is not BaseModel and issubclass(annotation, BaseModel):
+        return _struct_dtype(annotation, parents)
+    raise TypeError(f"Unsupported Polars field type for {path}: {annotation!r}")
+
+
+def _response_dtype(response_format: type[str] | type[BaseModel]) -> pl.DataType:
+    if response_format is str:
+        return pl.String()
+    if (
+        isinstance(response_format, type)
+        and response_format is not BaseModel
+        and issubclass(response_format, BaseModel)
+    ):
+        return _struct_dtype(response_format, frozenset())
+    raise TypeError("Polars response format must be str or a Pydantic BaseModel subclass")
+
+
+def _response_value(value: object, dtype: pl.DataType | DataTypeClass) -> object:
+    if value is None:
+        return None
+    if isinstance(dtype, pl.Struct):
+        if not isinstance(value, BaseModel):
+            raise TypeError("Polars Struct output requires a validated Pydantic model")
+        return {field.name: _response_value(getattr(value, field.name), field.dtype) for field in dtype.fields}
+    if isinstance(dtype, pl.List):
+        if not isinstance(value, list):
+            raise TypeError("Polars List field requires a list")
+        return [_response_value(item, dtype.inner) for item in value]
+    if dtype == pl.Int64 and isinstance(value, int) and not -(2**63) <= value < 2**63:
+        raise OverflowError("Polars response integer is outside the Int64 range")
+    return value
+
+
+def _validate_options(
+    column: str,
+    output: str,
+    batch_size: int | None,
+    show_progress: bool,
+    retry_policy: RetryPolicy | None,
+    api_kwargs: dict[str, Any],
+    *,
+    responses: bool,
+) -> dict[str, Any]:
+    if not isinstance(column, str):
+        raise TypeError("column must be a literal string column name")
+    if not isinstance(output, str):
+        raise TypeError("output must be a string column name")
+    if batch_size is not None and (not isinstance(batch_size, int) or isinstance(batch_size, bool)):
+        raise TypeError("batch_size must be an integer or None")
+    if not isinstance(show_progress, bool):
+        raise TypeError("show_progress must be a bool")
+    if retry_policy is not None and not isinstance(retry_policy, RetryPolicy):
+        raise TypeError("retry_policy must be a RetryPolicy or None")
+    if "multimodal" in api_kwargs:
+        raise TypeError("Polars operations accept text inputs only; multimodal is not supported")
+    return _request_options(api_kwargs, responses=responses)
+
+
+@dataclass(frozen=True)
+class _FrameOperations:
+    _frame: pl.DataFrame | pl.LazyFrame
+
+    def _append(
+        self,
+        column: str,
+        output: str,
+        dtype: pl.DataType,
+        infer: Callable[[list[str]], list[_Result]],
+        convert: Callable[[_Result], object],
+    ) -> pl.DataFrame:
+        frame = self._frame.collect() if isinstance(self._frame, pl.LazyFrame) else self._frame
+        if column not in frame.columns:
+            raise ValueError(f"Polars input column {column!r} is missing")
+        if output in frame.columns:
+            raise ValueError(f"Polars output column {output!r} already exists")
+        source = frame.get_column(column)
+        if source.dtype not in (pl.String, pl.Null):
+            raise TypeError(f"Polars input column {column!r} must have String or Null dtype, got {source.dtype}")
+
+        values: list[str | None] = source.to_list()
+        texts = [value for value in values if value is not None]
+        results = infer(texts) if texts else []
+        if len(results) != len(texts):
+            raise ValueError(f"Expected one result per non-null input ({len(texts)}), got {len(results)}")
+        ordered = iter(results)
+        aligned = [None if value is None else convert(next(ordered)) for value in values]
+        return frame.hstack([pl.Series(output, aligned, dtype=dtype, strict=True)])
+
+    def _responses(
+        self,
+        column: str,
+        instructions: str,
+        *,
+        output: str,
+        response_format: type[str] | type[BaseModel] = str,
+        batch_size: int | None = None,
+        show_progress: bool = True,
+        max_validation_retries: int = 3,
+        retry_policy: RetryPolicy | None = None,
+        **api_kwargs: Any,
+    ) -> pl.DataFrame:
+        """Append text or structured responses for one column.
+
+        Args:
+            column (str): Literal name of a String or Null input column.
+            instructions (str): System instructions for the Responses API.
+            output (str): Name of the new column; it must not exist.
+            response_format (type[str] | type[BaseModel]): Text or a supported Pydantic response model.
+            batch_size (int | None): Cache batch size; None enables auto-tuning.
+            show_progress (bool): Show progress in notebook environments.
+            max_validation_retries (int): Additional validation correction attempts.
+            retry_policy (RetryPolicy | None): Transport limits; None preserves SDK retries.
+            **api_kwargs: Additional SDK options, subject to the core's protected fields.
+
+        Returns:
+            pl.DataFrame: The materialized frame with a String or Struct output column.
+        """
+        options = _validate_options(column, output, batch_size, show_progress, retry_policy, api_kwargs, responses=True)
+        if not isinstance(instructions, str):
+            raise TypeError("instructions must be a string")
+        if not isinstance(max_validation_retries, int) or isinstance(max_validation_retries, bool):
+            raise TypeError("max_validation_retries must be an integer")
+        if max_validation_retries < 0:
+            raise ValueError("max_validation_retries must be >= 0")
+        dtype = _response_dtype(response_format)
+
+        def infer(texts: list[str]) -> list[str | BaseModel | None]:
+            cache = BatchCache[str, str | BaseModel | None](
+                batch_size=batch_size, show_progress=show_progress, max_cache_size=DEFAULT_MANAGED_CACHE_SIZE
+            )
+            try:
+                return BatchResponses(
+                    client=get_client(),
+                    model_name=get_responses_model(),
+                    system_message=instructions,
+                    response_format=response_format,
+                    cache=cache,
+                    max_validation_retries=max_validation_retries,
+                    retry_policy=retry_policy,
+                    api_kwargs=options,
+                ).parse(texts)
+            finally:
+                cache.close()
+
+        return self._append(column, output, dtype, infer, lambda value: _response_value(value, dtype))
+
+    def _task(
+        self,
+        column: str,
+        task: PreparedTask[_Response],
+        *,
+        output: str,
+        batch_size: int | None = None,
+        show_progress: bool = True,
+        max_validation_retries: int = 3,
+        retry_policy: RetryPolicy | None = None,
+        **api_kwargs: Any,
+    ) -> pl.DataFrame:
+        """Append responses using a prepared task's instructions and format.
+
+        Args:
+            column (str): Literal name of a String or Null input column.
+            task (PreparedTask): Instructions and response format for this operation.
+            output (str): Name of the new column; it must not exist.
+            batch_size (int | None): Cache batch size; None enables auto-tuning.
+            show_progress (bool): Show progress in notebook environments.
+            max_validation_retries (int): Additional validation correction attempts.
+            retry_policy (RetryPolicy | None): Transport limits; None preserves SDK retries.
+            **api_kwargs: Additional SDK options, subject to the core's protected fields.
+
+        Returns:
+            pl.DataFrame: The materialized frame with a String or Struct output column.
+        """
+        if not isinstance(task, PreparedTask):
+            raise TypeError("task must be a PreparedTask")
+        return self._responses(
+            column,
+            task.instructions,
+            output=output,
+            response_format=task.response_format,
+            batch_size=batch_size,
+            show_progress=show_progress,
+            max_validation_retries=max_validation_retries,
+            retry_policy=retry_policy,
+            **api_kwargs,
+        )
+
+    def _embeddings(
+        self,
+        column: str,
+        *,
+        output: str,
+        batch_size: int | None = None,
+        show_progress: bool = True,
+        limits: EmbeddingLimits | None = None,
+        retry_policy: RetryPolicy | None = None,
+        **api_kwargs: Any,
+    ) -> pl.DataFrame:
+        """Append float32 embeddings for one column.
+
+        Args:
+            column (str): Literal name of a String or Null input column.
+            output (str): Name of the new column; it must not exist.
+            batch_size (int | None): Cache batch size; None enables auto-tuning.
+            show_progress (bool): Show progress in notebook environments.
+            limits (EmbeddingLimits | None): Provider item and token limits; None uses core defaults.
+            retry_policy (RetryPolicy | None): Transport limits; None preserves SDK retries.
+            **api_kwargs: Additional SDK options, subject to the core's protected fields.
+
+        Returns:
+            pl.DataFrame: The materialized frame with a List(Float32) output column.
+        """
+        options = _validate_options(
+            column, output, batch_size, show_progress, retry_policy, api_kwargs, responses=False
+        )
+        if limits is not None and not isinstance(limits, EmbeddingLimits):
+            raise TypeError("limits must be an EmbeddingLimits or None")
+
+        def infer(texts: list[str]) -> list[NDArray[np.float32]]:
+            cache = BatchCache[str, NDArray[np.float32]](
+                batch_size=batch_size, show_progress=show_progress, max_cache_size=DEFAULT_MANAGED_CACHE_SIZE
+            )
+            try:
+                return BatchEmbeddings(
+                    client=get_client(),
+                    model_name=get_embeddings_model(),
+                    cache=cache,
+                    limits=limits if limits is not None else EmbeddingLimits(),
+                    retry_policy=retry_policy,
+                    api_kwargs=options,
+                ).create(texts)
+            finally:
+                cache.close()
+
+        return self._append(column, output, pl.List(pl.Float32), infer, lambda row: row.tolist())
+
+
+@dataclass(frozen=True)
+class _DataFrameAI(_FrameOperations):
+    responses = _FrameOperations._responses
+    task = _FrameOperations._task
+    embeddings = _FrameOperations._embeddings
+
+
+@dataclass(frozen=True)
+class _LazyFrameAI(_FrameOperations):
+    collect_responses = _FrameOperations._responses
+    collect_task = _FrameOperations._task
+    collect_embeddings = _FrameOperations._embeddings
+
+
+_missing = object()
+for _frame_type in (pl.DataFrame, pl.LazyFrame):
+    if getattr_static(_frame_type, "ai", _missing) is not _missing:
+        raise RuntimeError(f"Cannot register openaivec: Polars {_frame_type.__name__}.ai is already in use")
+
+pl.api.register_dataframe_namespace("ai")(_DataFrameAI)
+pl.api.register_lazyframe_namespace("ai")(_LazyFrameAI)

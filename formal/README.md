@@ -13,7 +13,8 @@ your path, run these commands from the repository root:
 
 ```bash
 set -euo pipefail
-uv sync --frozen --group docs
+uv sync --frozen --group docs --extra polars
+export GITHUB_SHA="$(git rev-parse HEAD)"
 export OPENAIVEC_THEOREM_REPORT="$PWD/formal/.lake/theorems.json"
 export OPENAIVEC_EXECUTION_CONFORMANCE="$PWD/formal/.lake/execution.json"
 export OPENAIVEC_INTEGRATIONS_CONFORMANCE="$PWD/formal/.lake/integrations.json"
@@ -25,9 +26,9 @@ export OPENAIVEC_CONTRACT_CASES="$PWD/formal/.lake/cases.json"
   lake env lean -DwarningAsError=true Verify.lean
   lake env leanchecker --fresh -v Verify
 )
-uv run --frozen python -m formal.check_contracts
+uv run --frozen --group docs --extra polars python -m formal.check_contracts
 python3 formal/render_docs.py "$OPENAIVEC_THEOREM_REPORT" --evidence formal/.lake/verified-contracts.json
-uv run --frozen mkdocs build --strict -d site
+uv run --frozen --group docs --extra polars mkdocs build --strict -d site
 ```
 
 [Required.lean](Required.lean) and [Verify.lean](Verify.lean) pin critical theorem
@@ -37,6 +38,14 @@ implementation comparison to its issue, checked statements, source, pytest node
 and expected case IDs. The docs job rejects skipped tests and missing cases.
 It publishes the outcomes and revision in the `verified-contracts` artifact.
 The regular pytest suite skips generated comparisons when fixtures are absent.
+
+For Polars, the model treats source row data, schema inspection, SDK replies,
+and value conversion as boundary inputs. `singletonBatches` represents
+`batch_size=1` with no retries or provider splits; it is not a request-count
+claim for real providers. The case comparisons retain observed send order and
+exercise the public eager/lazy accessors using a fake SDK. Focused Python
+tests also check the concrete Pydantic-to-Polars type mapping. Run the same
+Polars tests on Python 3.11 with `--with 'polars==1.32.3'` to check the floor.
 
 The replay target is `Verify`, which imports every model module. The `--fresh`
 mode checks it and its transitive imports from an empty kernel environment.
