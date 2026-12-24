@@ -1,12 +1,22 @@
 import asyncio
 import json
+import threading
 from threading import Event
 from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 from openai import AsyncOpenAI, OpenAI
-from pydantic import create_model
+from pydantic import (
+    AliasPath,
+    BaseModel,
+    Field,
+    PrivateAttr,
+    RootModel,
+    create_model,
+    field_serializer,
+    field_validator,
+)
 
 from openaivec import pandas_ext
 from openaivec._cache import AsyncBatchCache, BatchCache, DuckDBCacheBackend
@@ -91,13 +101,18 @@ async def _run_parse_trace(monkeypatch, steps, asynchronous, inferred):
         result = await _parse(asynchronous, series, instructions, cache, None if inferred else models[field])
         assert work == step["work"]
         assert result.index.equals(series.index) and result.name == series.name
-        assert [x.model_dump() if x is not None else None for x in result] == [
-            {field: value} if value is not None else None for value in step["results"]
-        ]
+        expected = [{field: value} if value is not None else None for value in step["results"]]
+        assert [x.model_dump() if x is not None else None for x in result] == expected
         used_types = {type(x) for x in result if x is not None}
         assert len(used_types) == 1
         if not inferred:
             assert used_types == {models[field]}
+        for position, row in enumerate(result):
+            if row is not None:
+                setattr(row, field, "edited")
+                expected[position] = {field: "edited"}
+                assert [x.model_dump() if x is not None else None for x in result] == expected
+                break
 
 
 async def test_parse_cache_against_lean(monkeypatch, contract_cases):
@@ -228,3 +243,308 @@ def test_nonimportable_explicit_duckdb_format_fails_before_extraction(monkeypatc
             )
     finally:
         backend.close()
+
+
+class _NestedDetail(BaseModel):
+    note: str
+    items: list[str]
+
+
+class _IsolatedReview(BaseModel):
+    summary: str
+    tags: list[str]
+    detail: _NestedDetail
+    _scratch: list[str] = PrivateAttr(default_factory=list)
+    _items: list[str] = PrivateAttr()
+
+    def model_post_init(self, context: object) -> None:
+        self._scratch.append(self.summary)
+        self._items = self.detail.items
+
+    @property
+    def scratch(self) -> list[str]:
+        return self._scratch
+
+
+def _nested_schema(prompt: str) -> SchemaInferenceOutput:
+    return SchemaInferenceOutput(
+        instructions="infer",
+        examples_summary="text",
+        examples_instructions_alignment="extract",
+        object_spec=ObjectSpec(
+            name="IsolatedReview",
+            fields=[
+                FieldSpec(name="summary", type="string", description="Summary"),
+                FieldSpec(name="tags", type="string_array", description="Tags"),
+                FieldSpec(
+                    name="detail",
+                    type="object",
+                    description="Details",
+                    object_spec=ObjectSpec(
+                        name="NestedDetail",
+                        fields=[
+                            FieldSpec(name="note", type="string", description="Note"),
+                            FieldSpec(name="items", type="string_array", description="Items"),
+                        ],
+                    ),
+                ),
+            ],
+        ),
+        inference_prompt=prompt,
+    )
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("inferred", [False, True])
+@pytest.mark.parametrize("backend_kind", ["memory", "duckdb"])
+async def test_parse_cache_isolates_mutable_models(monkeypatch, tmp_path, asynchronous, inferred, backend_kind):
+    expected = {"summary": "OK", "tags": ["t1"], "detail": {"note": "n1", "items": ["i1"]}}
+    calls: list[list[str]] = []
+
+    def provider(**kwargs):
+        rows = json.loads(kwargs["input"])["user_messages"]
+        calls.append([row["body"] for row in rows])
+        if [row["body"] for row in rows] == ["none"]:
+            return SimpleNamespace(output_parsed=None)
+        return SimpleNamespace(
+            output_parsed=kwargs["text_format"].model_validate(
+                {"assistant_messages": [{"id": row["id"], "body": expected} for row in rows]}
+            )
+        )
+
+    _install_parse(monkeypatch, provider, {"nested": _nested_schema("Summarize")})
+    backend = DuckDBCacheBackend.of(str(tmp_path / "isolate.duckdb")) if backend_kind == "duckdb" else None
+    try:
+        cache_kwargs = {"batch_size": 0, **({"cache": backend} if backend is not None else {})}
+        cache = AsyncBatchCache(**cache_kwargs) if asynchronous else BatchCache(**cache_kwargs)
+        model = None if inferred else _IsolatedReview
+        instructions = "nested" if inferred else "Summarize"
+
+        empty = await _parse(asynchronous, pd.Series(["none"]), instructions, cache, model)
+        assert empty.iloc[0] is None
+        first = await _parse(asynchronous, pd.Series(["x", "none", "x"], index=[1, 2, 3]), instructions, cache, model)
+        assert calls == [["none"], ["x"]]
+        assert first.iloc[1] is None
+        assert first.iloc[0] is not first.iloc[2]
+        assert first.iloc[0].tags is not first.iloc[2].tags
+        assert first.iloc[0].detail is not first.iloc[2].detail
+        assert first.iloc[0].detail.items is not first.iloc[2].detail.items
+        assert type(first.iloc[0]) is type(first.iloc[2])
+        if not inferred:
+            assert type(first.iloc[0]) is _IsolatedReview
+
+        first.iloc[0].summary = "edited"
+        first.iloc[0].tags.append("changed")
+        first.iloc[0].detail.note = "edited-note"
+        first.iloc[0].detail.items.append("changed-item")
+        assert first.iloc[2].model_dump() == expected
+        if not inferred:
+            first.iloc[0].scratch.append("changed")
+
+        mixed = await _parse(asynchronous, pd.Series(["x", "y", "x"]), instructions, cache, model)
+        assert calls == [["none"], ["x"], ["y"]]
+        assert [row.model_dump() for row in mixed] == [expected, expected, expected]
+        assert mixed.iloc[0] is not mixed.iloc[2]
+        assert mixed.iloc[0].detail is not mixed.iloc[2].detail
+        mixed.iloc[0].summary = "edited-again"
+        mixed.iloc[0].detail.items.append("changed-again")
+        assert mixed.iloc[2].model_dump() == expected
+
+        hit = await _parse(asynchronous, pd.Series(["x", "x"]), instructions, cache, model)
+        assert calls == [["none"], ["x"], ["y"]]
+        assert [row.model_dump() for row in hit] == [expected, expected]
+        assert hit.iloc[0] is not hit.iloc[1]
+        assert hit.iloc[0].detail is not hit.iloc[1].detail
+        if not inferred:
+            assert [row.scratch for row in (first.iloc[0], first.iloc[2], hit.iloc[0])] == [
+                ["OK", "changed"],
+                ["OK"],
+                ["OK"],
+            ]
+            assert all(row._items is row.detail.items for row in (first.iloc[0], first.iloc[2], hit.iloc[0]))
+    finally:
+        if backend is not None:
+            backend.close()
+
+
+class _LockedDetail(BaseModel):
+    note: str
+    items: list[str]
+    _guard: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+
+
+class _LockedItem(BaseModel):
+    text: str
+    tags: list[str]
+    detail: _LockedDetail
+    _guard: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_parse_cache_isolates_models_with_unpicklable_private_attrs(monkeypatch, asynchronous):
+    expected = {"text": "OK", "tags": ["t1"], "detail": {"note": "n1", "items": ["i1"]}}
+    calls: list[list[str]] = []
+
+    def provider(**kwargs):
+        rows = json.loads(kwargs["input"])["user_messages"]
+        calls.append([row["body"] for row in rows])
+        body = [{"id": row["id"], "body": expected} for row in rows]
+        return SimpleNamespace(output_parsed=kwargs["text_format"].model_validate({"assistant_messages": body}))
+
+    _install_parse(monkeypatch, provider, {})
+    cache = AsyncBatchCache(batch_size=0) if asynchronous else BatchCache(batch_size=0)
+    first = await _parse(asynchronous, pd.Series(["x", "x"]), "Summarize", cache, _LockedItem)
+    assert calls == [["x"]] and [r.model_dump() for r in first] == [expected, expected]
+    assert first.iloc[0] is not first.iloc[1] and first.iloc[0]._guard is not first.iloc[1]._guard
+    assert (
+        first.iloc[0].detail is not first.iloc[1].detail
+        and first.iloc[0].detail._guard is not first.iloc[1].detail._guard
+    )
+    first.iloc[0].text = "edited"
+    first.iloc[0].tags.append("changed")
+    first.iloc[0].detail.items.append("changed-item")
+    assert first.iloc[1].model_dump() == expected
+    hit = await _parse(asynchronous, pd.Series(["x"]), "Summarize", cache, _LockedItem)
+    assert calls == [["x"]] and hit.iloc[0].model_dump() == expected
+    assert hit.iloc[0] is not first.iloc[1] and hit.iloc[0]._guard is not first.iloc[1]._guard
+    assert (
+        hit.iloc[0].detail is not first.iloc[1].detail and hit.iloc[0].detail._guard is not first.iloc[1].detail._guard
+    )
+
+
+class _RoundTripEdgeModel(BaseModel):
+    label: str = Field(validation_alias="in_label", serialization_alias="out_label")
+    count: int = Field(validation_alias="optional")
+    nested: str = Field(validation_alias=AliasPath("meta", "nested"))
+    optional: str = Field(default="default", validation_alias="opt")
+    _guard: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+
+    @field_serializer("count")
+    def _ser_count(self, value: int) -> str:
+        return f"${value}"
+
+    @field_validator("label")
+    @classmethod
+    def _bump_label(cls, value: str) -> str:
+        return f"{value}!"
+
+
+class _LockedRoot(RootModel[list[_LockedDetail]]):
+    _guard: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+    _private_detail: _LockedDetail = PrivateAttr()
+
+
+def test_copy_parse_value_preserves_aliases_serializers_validators_fields_set_and_root():
+    from openaivec._schema.cache import _copy_parse_value
+
+    item = _RoundTripEdgeModel.model_validate({"in_label": "ok", "optional": 5, "meta": {"nested": "v"}})
+    copied = _copy_parse_value(item)
+    assert copied is not item and copied._guard is not item._guard
+    assert (copied.label, copied.count, copied.nested, copied.optional) == ("ok!", 5, "v", "default")
+    assert copied.model_fields_set == item.model_fields_set == {"label", "count", "nested"}
+
+    root = _LockedRoot([_LockedDetail(note="n", items=["a"])])
+    root._private_detail = _LockedDetail(note="private", items=["b"])
+    root._private_detail.items = root.root[0].items
+    root_copy = _copy_parse_value(root)
+    assert root_copy is not root and root_copy._guard is not root._guard
+    assert root_copy.root[0] is not root.root[0] and root_copy.root[0]._guard is not root.root[0]._guard
+    assert root_copy._private_detail._guard is not root._private_detail._guard
+    assert root_copy._private_detail.items is root_copy.root[0].items
+    root_copy.root[0].items.append("b")
+    assert root.root[0].items == ["a"]
+
+
+@pytest.mark.parametrize("location", ["field", "private", "held"])
+def test_copy_parse_value_does_not_discard_uncopyable_state(location):
+    from openaivec._schema.cache import _copy_parse_value
+
+    class Item(BaseModel):
+        state: object = None
+        _guard: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+        _notes: dict[str, object] = PrivateAttr(default_factory=dict)
+
+    guard = threading.Lock()
+    item = Item(state=guard if location == "field" else None)
+    if location == "field":
+        item._guard = guard
+    if location == "private":
+        item._notes = {"items": ["retain"], "lock": guard}
+    if location == "held":
+        with item._guard, pytest.raises(TypeError, match="held private lock"):
+            _copy_parse_value(item)
+    else:
+        with pytest.raises(TypeError, match="cannot pickle"):
+            _copy_parse_value(item)
+
+
+class _ValidatedDetail(_LockedDetail):
+    _notes: list[str] = PrivateAttr(default=["fresh"])
+    _links: dict[str, object] = PrivateAttr()
+
+    @field_validator("note")
+    @classmethod
+    def mark_validated(cls, value: str) -> str:
+        return value + "!"
+
+    def model_post_init(self, context: object) -> None:
+        self.items.append("initialized")
+        self._notes.append(self.note)
+        self._links = {"items": self.items, "guard": self._guard}
+
+    @property
+    def notes(self) -> list[str]:
+        return self._notes
+
+
+class _ValidatedItem(BaseModel):
+    details: list[_ValidatedDetail] = Field(alias="payload")
+    optional: str = "default"
+
+
+class _ExcludedItem(_ValidatedItem):
+    required: str = Field(exclude=True)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("excluded", [False, True])
+async def test_parse_cache_preserves_validated_fields_and_private_state(monkeypatch, asynchronous, excluded):
+    model = _ExcludedItem if excluded else _ValidatedItem
+    payload = {"payload": [{"note": "n1", "items": ["i1"]}]}
+    if excluded:
+        payload["required"] = "excluded from serialization"
+    calls = []
+
+    def provider(**kwargs):
+        rows = json.loads(kwargs["input"])["user_messages"]
+        calls.append([row["body"] for row in rows])
+        body = [{"id": row["id"], "body": payload} for row in rows]
+        return SimpleNamespace(output_parsed=kwargs["text_format"].model_validate({"assistant_messages": body}))
+
+    _install_parse(monkeypatch, provider, {})
+    cache = AsyncBatchCache(batch_size=0) if asynchronous else BatchCache(batch_size=0)
+    first = await _parse(asynchronous, pd.Series(["x", "x"]), "Summarize", cache, model)
+    first.iloc[0].details[0].items.append("changed")
+    first.iloc[0].details[0]._notes.append("changed")
+    hit = await _parse(asynchronous, pd.Series(["x"]), "Summarize", cache, model)
+
+    assert calls == [["x"]]
+    assert [row.details[0].notes for row in (first.iloc[0], first.iloc[1], hit.iloc[0])] == [
+        ["fresh", "n1!", "changed"],
+        ["fresh", "n1!"],
+        ["fresh", "n1!"],
+    ]
+    fields_set = {"details", "required"} if excluded else {"details"}
+    for row in (first.iloc[1], hit.iloc[0]):
+        assert type(row) is model
+        detail = row.details[0]
+        assert type(detail) is _ValidatedDetail
+        assert detail.note == "n1!"
+        assert detail.items == ["i1", "initialized"]
+        assert detail._links["items"] is detail.items
+        assert detail._links["guard"] is detail._guard
+        assert detail._guard is not first.iloc[0].details[0]._guard
+        assert row.model_fields_set == fields_set
+        assert row.optional == "default"
+        if excluded:
+            assert row.required == payload["required"]

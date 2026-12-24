@@ -60,9 +60,17 @@ schema, effective extraction instructions, Responses model name and multimodal
 mode. Old unscoped entries are not reused. Equivalent inference results share
 extraction work; inference itself may still run. With a DuckDB cache, generated
 models from schema inference can be reused after reopening the database.
-Custom explicit Pydantic models must be picklable for DuckDB persistence; use an
-importable model or an in-memory cache for a local model. Use separate caches if
-you change the provider, request options, or custom model validation code.
+Each Pydantic result has independent field data and copyable private state,
+including nested models and containers. References shared by field values and
+private attributes stay shared within one result. Copying does not rerun
+validation or custom `model_post_init` hooks.
+An unlocked `threading.Lock` stored directly in a
+`PrivateAttr(default_factory=threading.Lock)` is replaced with a fresh lock in
+that result's private state. Held locks and any other values that cannot be
+deep-copied raise an error instead of being reset. Use a memory cache for
+locks: explicit model classes and instances must be picklable for DuckDB
+persistence. Use separate caches if you change the provider, request options,
+or custom model validation code.
 For `responses_with_cache` and `task_with_cache`, reuse a cache only with the
 same operation configuration. Clear explicitly managed caches when finished.
 

@@ -1,8 +1,12 @@
 import json
 import pickle
+from _thread import LockType
+from collections import deque
+from collections.abc import Iterator
+from copy import deepcopy
 from hashlib import sha256
 from threading import Lock
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
@@ -103,17 +107,81 @@ def _parse_scope(
     return _PARSE_SCOPE_PREFIX + _digest((identity, schema, instructions, model_name, multimodal)) + ":"
 
 
+def _parse_models(value: object, seen: set[int]) -> Iterator[tuple[BaseModel, dict[str, Any]]]:
+    if id(value) in seen:
+        return
+    seen.add(id(value))
+    if isinstance(value, BaseModel):
+        fields = {name: value.__dict__[name] for name in type(value).model_fields if name in value.__dict__}
+        for item in fields.values():
+            yield from _parse_models(item, seen)
+        yield from _parse_models(getattr(value, "__pydantic_extra__", None), seen)
+        yield from _parse_models(getattr(value, "__pydantic_private__", None), seen)
+        yield value, fields
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield from _parse_models(key, seen)
+            yield from _parse_models(item, seen)
+    elif isinstance(value, (list, tuple, set, frozenset, deque)):
+        for item in value:
+            yield from _parse_models(item, seen)
+
+
+def _copy_parse_model(value: BaseModel) -> BaseModel:
+    models: list[tuple[BaseModel, BaseModel]] = []
+    for model, fields in _parse_models(value, set()):
+        clone = object.__new__(type(model))
+        BaseModel.__setstate__(
+            clone,
+            {
+                "__dict__": fields,
+                "__pydantic_extra__": getattr(model, "__pydantic_extra__", None),
+                "__pydantic_fields_set__": model.model_fields_set.copy(),
+                "__pydantic_private__": None,
+            },
+        )
+        models.append((model, clone))
+    # Register nested clones before deepcopy reaches their process-local private state.
+    memo: dict[int, Any] = {id(model): clone for model, clone in models}
+    for model, clone in models:
+        object.__setattr__(clone, "__dict__", deepcopy(clone.__dict__, memo))
+        object.__setattr__(clone, "__pydantic_extra__", deepcopy(getattr(model, "__pydantic_extra__", None), memo))
+    # Replace private locks only after copying fields, so a lock in field data still fails.
+    for model, _ in models:
+        private = getattr(model, "__pydantic_private__", None)
+        if not private:
+            continue
+        for name, attr in type(model).__private_attributes__.items():
+            lock = private.get(name)
+            if attr.default_factory is Lock and isinstance(lock, LockType) and id(lock) not in memo:
+                if lock.locked():
+                    raise TypeError(f"Cannot copy held private lock {type(model).__qualname__}.{name}")
+                memo[id(lock)] = Lock()
+    for model, clone in models:
+        object.__setattr__(clone, "__pydantic_private__", deepcopy(getattr(model, "__pydantic_private__", None), memo))
+    return models[-1][1]
+
+
+def _copy_parse_value(value: T | None) -> T | None:
+    if isinstance(value, BaseModel):
+        return cast(T, _copy_parse_model(value))
+    return value
+
+
 def _restore_parse_types(model: type[T], values: list[T | None]) -> list[T | None]:
     if not isinstance(model, type) or _inferred_spec(model) is None:
-        return values
+        return [_copy_parse_value(value) for value in values]
     adapter: TypeAdapter[T] = TypeAdapter(model)
     schema = adapter.json_schema()
     converted: dict[int, T] = {}
     checked: set[type] = set()
     result: list[T | None] = []
     for value in values:
-        if value is None or type(value) is model:
-            result.append(value)
+        if value is None:
+            result.append(None)
+            continue
+        if type(value) is model:
+            result.append(_copy_parse_value(value))
             continue
         if not isinstance(value, _InferredModel):
             raise ValueError("Cached value does not belong to the resolved inferred schema")
@@ -121,7 +189,11 @@ def _restore_parse_types(model: type[T], values: list[T | None]) -> list[T | Non
             if type(value).model_json_schema() != schema:
                 raise ValueError("Cached value does not belong to the resolved inferred schema")
             checked.add(type(value))
-        if id(value) not in converted:
-            converted[id(value)] = adapter.validate_json(json.dumps(value.model_dump(mode="json")), strict=True)
-        result.append(converted[id(value)])
+        key = id(value)
+        if key not in converted:
+            restored = adapter.validate_json(json.dumps(value.model_dump(mode="json")), strict=True)
+            converted[key] = restored
+            result.append(restored)
+        else:
+            result.append(_copy_parse_value(converted[key]))
     return result
