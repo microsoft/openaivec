@@ -70,8 +70,20 @@ Pydantic model order. An absent structured response produces null values for
 those fields, including when an Arrow batch has no parsed result at all.
 `typing.Optional[T]` and `T | None` map to Spark's type for `T`. A union with
 multiple non-null alternatives raises `ValueError`. Common field mappings are
-`str` to `StringType`, `int` to `IntegerType`, `float` to `FloatType`, `bool`
+`str` to `StringType`, `int` to `LongType`, `float` to `DoubleType`, `bool`
 to `BooleanType`, `list[T]` to `ArrayType`, and nested models to `StructType`.
+Integers outside `[-2**63, 2**63 - 1]` raise a worker error identifying the
+field path, including any nested field and array index. Missing results do not
+round large integer values in other rows.
+
+**Schema migration:** Structured numeric fields were previously Spark `INT`
+(`IntegerType`) and `FLOAT` (`FloatType`). Update downstream schemas or tables
+to `BIGINT` (`LongType`) and `DOUBLE` (`DoubleType`), including nested and array
+fields. If a consumer must retain its old schema, cast explicitly after
+checking that narrowing is safe for its data. This change does not affect the
+`ArrayType(FloatType())` returned by `embeddings_udf()` or the `FloatType`
+returned by `similarity_udf()`. The latter requires equal vector dimensions
+for every row it processes.
 
 `count_tokens_udf()` uses `o200k_base` and yields zero for non-string inputs,
 including SQL `NULL`. `split_to_chunks_udf()` uses the same encoding and yields

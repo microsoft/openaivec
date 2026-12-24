@@ -1,16 +1,22 @@
 """Validation and Arrow columns must survive PySpark's UDF transport."""
 
 from collections.abc import Iterator
+from io import BytesIO
+from json import dumps
+from re import escape
 from threading import Lock
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pandas as pd
+import pyarrow as pa
 import pytest
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 pytest.importorskip("pyspark")
+from pyspark.errors import PythonException
 from pyspark.serializers import CloudPickleSerializer
+from pyspark.sql.pandas.serializers import ArrowStreamPandasUDFSerializer
 
 from openaivec import PreparedTask, spark_ext
 from openaivec._schema.spec import EnumSpec, FieldSpec, ObjectSpec, _build_model
@@ -162,3 +168,126 @@ def test_local_spark_schema_transport(spark_session):
     frame = spark_session.createDataFrame([("text",), ("",)], ["value"]).coalesce(1)
     rows = frame.select(probe("value").alias("out")).collect()
     assert [row.out.asDict() for row in rows] == [{"is_": "já", "en": "yes"}, {"is_": None, "en": None}]
+
+
+@pytest.fixture
+def numeric_udf():
+    class Nested(BaseModel):
+        id: int
+        ids: list[int | None]
+        amounts: list[float]
+
+    class Numeric(BaseModel):
+        id: int | None
+        amount: float
+        nested: Nested | None = None
+
+    udf = spark_ext.responses_udf("extract numeric fields", response_format=Numeric, model_name="test")
+    worker = udf.func
+
+    def run(parts: Iterator[pd.Series]) -> Iterator[pd.DataFrame]:
+        async def predict(batch, inputs):
+            return [batch.response_format.model_validate_json(item) if item else None for item in inputs]
+
+        with (
+            patch.object(spark_ext, "get_async_client", return_value=object()),
+            patch.object(spark_ext.AsyncBatchResponses, "parse", predict),
+        ):
+            yield from worker(parts)
+
+    return run, udf.returnType
+
+
+def _numeric_payloads():
+    return [
+        {
+            "id": 2**31,
+            "amount": 16777217.0,
+            "nested": {"id": 2**53 + 1, "ids": [-(2**63), None, 2**63 - 1], "amounts": [0.1, 16777217.0]},
+        },
+        {"id": 2**53 + 1, "amount": 0.1, "nested": None},
+        None,
+        {"id": None, "amount": 1.0000000000000002, "nested": None},
+        {"id": -(2**63), "amount": 0.0, "nested": None},
+        {"id": 2**63 - 1, "amount": 0.0, "nested": None},
+    ]
+
+
+def _arrow_round_trip(batch, schema, safecheck):
+    serializer = ArrowStreamPandasUDFSerializer(
+        timezone="UTC", safecheck=safecheck, assign_cols_by_name=True, df_for_struct=True, arrow_cast=True
+    )
+    output = BytesIO()
+    serializer.dump_stream(iter([(batch, schema)]), output)
+    with pa.ipc.open_stream(output.getvalue()[4:]) as reader:
+        return reader.read_all().column(0).to_pylist()
+
+
+@pytest.mark.parametrize("safecheck", [False, True])
+def test_spark_numeric_arrow_round_trip(numeric_udf, safecheck):
+    run, schema = numeric_udf
+    inputs = _numeric_payloads()
+    [batch] = run(iter([pd.Series([dumps(row) if row is not None else "" for row in inputs])]))
+    rows = _arrow_round_trip(batch, schema, safecheck)
+    assert rows == [row if row is not None else dict.fromkeys(schema.fieldNames()) for row in inputs]
+
+
+@pytest.mark.parametrize(
+    ("fields", "path"),
+    [
+        ({"id": 2**63}, r"id"),
+        ({"nested": {"id": -(2**63) - 1, "ids": [], "amounts": []}}, r"nested\.id"),
+        ({"nested": {"id": 1, "ids": [0, 2**63], "amounts": []}}, r"nested\.ids\[1\]"),
+    ],
+)
+def test_spark_numeric_range_error_identifies_field(numeric_udf, fields, path):
+    run, _ = numeric_udf
+    payload = {"id": 1, "amount": 0.0, **fields}
+    with pytest.raises(ValueError, match=rf"'{path}'.*signed 64-bit"):
+        list(run(iter([pd.Series([dumps(payload)])])))
+
+
+def test_spark_numeric_against_lean(numeric_udf, contract_cases):
+    run, schema = numeric_udf
+    for case in contract_cases["SPARK_NUMERIC"]:
+        parts = iter([pd.Series([dumps(row) if row is not None else "" for row in case["inputs"]])])
+        expected = case["expected"]
+        if "rejected" in expected:
+            with pytest.raises(ValueError, match=rf"'{escape(expected['rejected'])}'.*signed 64-bit"):
+                list(run(parts))
+            continue
+        [batch] = run(parts)
+        rows = [row if row is not None else dict.fromkeys(schema.fieldNames()) for row in expected["rows"]]
+        for safecheck in (False, True):
+            assert _arrow_round_trip(batch, schema, safecheck) == rows, (case["id"], safecheck)
+
+
+@pytest.mark.spark
+@pytest.mark.parametrize("safecheck", [False, True])
+def test_local_spark_numeric_round_trip(spark_session, numeric_udf, safecheck):
+    run, schema = numeric_udf
+    probe = spark_ext.pandas_udf(returnType=schema)(run)
+    inputs = _numeric_payloads()
+    frame = spark_session.createDataFrame([(dumps(row) if row is not None else "",) for row in inputs], ["value"])
+    safety_key = "spark.sql.execution.pandas.convertToArrowArraySafely"
+    previous = spark_session.conf.get(safety_key)
+    try:
+        spark_session.conf.set(safety_key, str(safecheck).lower())
+        output = frame.coalesce(1).select(probe("value").alias("out"))
+        assert output.schema["out"].dataType.simpleString() == (
+            "struct<id:bigint,amount:double,nested:struct<id:bigint,ids:array<bigint>,amounts:array<double>>>"
+        )
+        rows = [row.out.asDict(recursive=True) for row in output.collect()]
+    finally:
+        spark_session.conf.set(safety_key, previous)
+    assert rows == [row if row is not None else dict.fromkeys(schema.fieldNames()) for row in inputs]
+
+
+@pytest.mark.spark
+def test_local_spark_numeric_range_error(spark_session, numeric_udf):
+    run, schema = numeric_udf
+    probe = spark_ext.pandas_udf(returnType=schema)(run)
+    payload = dumps({"id": 0, "amount": 1.0, "nested": {"id": 1, "ids": [2**63], "amounts": []}})
+    frame = spark_session.createDataFrame([(payload,)], ["value"]).coalesce(1)
+    with pytest.raises(PythonException, match=r"'nested\.ids\[0\]'.*signed 64-bit"):
+        frame.select(probe("value")).collect()

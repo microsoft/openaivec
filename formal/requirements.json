@@ -380,6 +380,111 @@
     ]
   },
   {
+    "id": "COSINE",
+    "issue": 298,
+    "proofs": [
+      "OpenAIVec.NumericResults.Cosine.compatible_iff_rectangular",
+      "OpenAIVec.NumericResults.Cosine.evaluate_preserves_count",
+      "OpenAIVec.NumericResults.Cosine.zero_vector_has_no_score"
+    ],
+    "implementation": [
+      "src/openaivec/pandas_ext/_common.py",
+      "src/openaivec/pandas_ext/_dataframe_sync.py",
+      "src/openaivec/spark_ext.py"
+    ],
+    "test": "tests/pandas_ext/test_arrow.py::test_cosine_against_lean",
+    "cases": [
+      "cosine-int8",
+      "cosine-broadcast",
+      "cosine-ragged-offsets",
+      "cosine-fixed-zero",
+      "cosine-variable-order",
+      "cosine-empty"
+    ]
+  },
+  {
+    "id": "SPARK_NUMERIC",
+    "issue": 299,
+    "proofs": [
+      "OpenAIVec.NumericResults.Spark.long_value_exact",
+      "OpenAIVec.NumericResults.Spark.long_value_rejects_outside",
+      "OpenAIVec.NumericResults.Spark.missing_long_stays_null",
+      "OpenAIVec.NumericResults.Spark.numeric_types_under_optional_and_array"
+    ],
+    "implementation": ["src/openaivec/spark_ext.py"],
+    "test": "tests/core/test_spark_schema.py::test_spark_numeric_against_lean",
+    "cases": [
+      "spark-numeric-signed",
+      "spark-numeric-nullable",
+      "spark-numeric-root-outside",
+      "spark-numeric-nested-outside",
+      "spark-numeric-array-outside"
+    ]
+  },
+  {
+    "id": "EMBEDDING_RESULTS",
+    "issue": 301,
+    "proofs": [
+      "OpenAIVec.NumericResults.Embeddings.edit_preserves_other_result",
+      "OpenAIVec.NumericResults.Embeddings.read_after_edit_is_cache_hit"
+    ],
+    "implementation": ["src/openaivec/_embeddings.py"],
+    "test": "tests/core/test_embedding_limits.py::test_embedding_results_against_lean",
+    "cases": [
+      "embed-duplicate-edit",
+      "embed-last-edit",
+      "embed-other-key",
+      "embed-empty"
+    ]
+  },
+  {
+    "id": "PARSE",
+    "issue": 297,
+    "proofs": [
+      "OpenAIVec.ResponseContracts.work_membership",
+      "OpenAIVec.ResponseContracts.result_at_position",
+      "OpenAIVec.ResponseContracts.writing_isolated"
+    ],
+    "implementation": [
+      "src/openaivec/_responses.py",
+      "src/openaivec/_schema/cache.py",
+      "src/openaivec/pandas_ext/_series_async.py",
+      "src/openaivec/pandas_ext/_series_sync.py"
+    ],
+    "test": "tests/pandas_ext/test_parse_cache.py::test_parse_cache_against_lean",
+    "cases": ["parse-schema", "parse-instructions"]
+  },
+  {
+    "id": "INFERRED-CACHE",
+    "issue": 302,
+    "proofs": ["OpenAIVec.ResponseContracts.restore_iff"],
+    "implementation": [
+      "src/openaivec/_cache/_backend.py",
+      "src/openaivec/_schema/cache.py",
+      "src/openaivec/_schema/spec.py"
+    ],
+    "test": "tests/_cache/test_inferred_values.py::test_inferred_records_against_lean",
+    "cases": ["inferred-valid", "inferred-version", "inferred-schema", "inferred-value"]
+  },
+  {
+    "id": "RESP-BUDGET",
+    "issue": 305,
+    "proofs": [
+      "OpenAIVec.ResponseContracts.admits_iff",
+      "OpenAIVec.ResponseContracts.correction_replaces_reserve"
+    ],
+    "implementation": ["src/openaivec/_responses.py"],
+    "test": "tests/test_responses.py::test_response_budget_against_lean",
+    "cases": [
+      "response-exact",
+      "response-over",
+      "response-singleton-exact",
+      "response-singleton-over",
+      "response-item-limit",
+      "response-output-reserve"
+    ]
+  },
+  {
     "id": "POLARS-001",
     "issue": 294,
     "proofs": [
