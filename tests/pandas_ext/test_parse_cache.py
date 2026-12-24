@@ -7,7 +7,16 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 from openai import AsyncOpenAI, OpenAI
-from pydantic import BaseModel, PrivateAttr, create_model
+from pydantic import (
+    AliasPath,
+    BaseModel,
+    Field,
+    PrivateAttr,
+    RootModel,
+    create_model,
+    field_serializer,
+    field_validator,
+)
 
 from openaivec import pandas_ext
 from openaivec._cache import AsyncBatchCache, BatchCache, DuckDBCacheBackend
@@ -377,3 +386,41 @@ async def test_parse_cache_isolates_models_with_unpicklable_private_attrs(monkey
     assert (
         hit.iloc[0].detail is not first.iloc[1].detail and hit.iloc[0].detail._guard is not first.iloc[1].detail._guard
     )
+
+
+class _RoundTripEdgeModel(BaseModel):
+    label: str = Field(validation_alias="in_label", serialization_alias="out_label")
+    count: int
+    nested: str = Field(validation_alias=AliasPath("meta", "nested"))
+    optional: str = "default"
+    _guard: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+
+    @field_serializer("count")
+    def _ser_count(self, value: int) -> str:
+        return f"${value}"
+
+    @field_validator("label")
+    @classmethod
+    def _bump_label(cls, value: str) -> str:
+        return f"{value}!"
+
+
+class _LockedRoot(RootModel[list[_LockedDetail]]):
+    _guard: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+
+
+def test_copy_parse_value_preserves_aliases_serializers_validators_fields_set_and_root():
+    from openaivec._schema.cache import _copy_parse_value
+
+    item = _RoundTripEdgeModel.model_validate({"in_label": "ok", "count": 5, "meta": {"nested": "v"}})
+    copied = _copy_parse_value(item)
+    assert copied is not item and copied._guard is not item._guard
+    assert (copied.label, copied.count, copied.nested, copied.optional) == ("ok!", 5, "v", "default")
+    assert copied.model_fields_set == item.model_fields_set == {"label", "count", "nested"}
+
+    root = _LockedRoot([_LockedDetail(note="n", items=["a"])])
+    root_copy = _copy_parse_value(root)
+    assert root_copy is not root and root_copy._guard is not root._guard
+    assert root_copy.root[0] is not root.root[0] and root_copy.root[0]._guard is not root.root[0]._guard
+    root_copy.root[0].items.append("b")
+    assert root.root[0].items == ["a"]
