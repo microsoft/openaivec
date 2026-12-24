@@ -756,7 +756,7 @@ class _AsyncSeriesOperations(_SeriesOperations):
     ) -> pl.Series:
         name = self._output_name(output)
         _validate_concurrency(max_concurrency)
-        _validate_options(
+        options = _validate_options(
             _SERIES_INPUT_COLUMN,
             _SERIES_OUTPUT_COLUMN,
             batch_size,
@@ -777,7 +777,7 @@ class _AsyncSeriesOperations(_SeriesOperations):
             show_progress=show_progress,
             max_validation_retries=max_validation_retries,
             retry_policy=retry_policy,
-            **api_kwargs,
+            **options,
         )
         return await to_thread(_series_output, frame, name)
 
@@ -819,7 +819,7 @@ class _AsyncSeriesOperations(_SeriesOperations):
     ) -> pl.Series:
         name = self._output_name(output)
         _validate_concurrency(max_concurrency)
-        _validate_options(
+        options = _validate_options(
             _SERIES_INPUT_COLUMN,
             _SERIES_OUTPUT_COLUMN,
             batch_size,
@@ -828,7 +828,7 @@ class _AsyncSeriesOperations(_SeriesOperations):
             api_kwargs,
             responses=False,
         )
-        _embedding_limits(limits)
+        effective_limits = _embedding_limits(limits)
         source = await to_thread(_series_frame, self._series)
         frame = await _AsyncFrameOperations(source)._embeddings(
             _SERIES_INPUT_COLUMN,
@@ -836,9 +836,9 @@ class _AsyncSeriesOperations(_SeriesOperations):
             batch_size=batch_size,
             max_concurrency=max_concurrency,
             show_progress=show_progress,
-            limits=limits,
+            limits=effective_limits,
             retry_policy=retry_policy,
-            **api_kwargs,
+            **options,
         )
         return await to_thread(_series_output, frame, name)
 
