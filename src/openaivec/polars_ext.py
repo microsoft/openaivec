@@ -756,6 +756,16 @@ class _AsyncSeriesOperations(_SeriesOperations):
     ) -> pl.Series:
         name = self._output_name(output)
         _validate_concurrency(max_concurrency)
+        _validate_options(
+            _SERIES_INPUT_COLUMN,
+            _SERIES_OUTPUT_COLUMN,
+            batch_size,
+            show_progress,
+            retry_policy,
+            api_kwargs,
+            responses=True,
+        )
+        _validate_response_args(instructions, response_format, max_validation_retries)
         source = await to_thread(_series_frame, self._series)
         frame = await _AsyncFrameOperations(source)._responses(
             _SERIES_INPUT_COLUMN,
@@ -809,6 +819,16 @@ class _AsyncSeriesOperations(_SeriesOperations):
     ) -> pl.Series:
         name = self._output_name(output)
         _validate_concurrency(max_concurrency)
+        _validate_options(
+            _SERIES_INPUT_COLUMN,
+            _SERIES_OUTPUT_COLUMN,
+            batch_size,
+            show_progress,
+            retry_policy,
+            api_kwargs,
+            responses=False,
+        )
+        _embedding_limits(limits)
         source = await to_thread(_series_frame, self._series)
         frame = await _AsyncFrameOperations(source)._embeddings(
             _SERIES_INPUT_COLUMN,
