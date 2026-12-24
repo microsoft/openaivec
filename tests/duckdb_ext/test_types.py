@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import typing
+from decimal import Decimal
 from enum import Enum
 from types import SimpleNamespace
 from typing import Optional
 
 import duckdb
 import pytest
-from pydantic import BaseModel, create_model
+from pydantic import BaseModel, Field, create_model
 
 from openaivec.duckdb_ext import (
     _pydantic_to_struct_type,
@@ -50,7 +51,7 @@ class TestPydanticToDuckDBDDL:
         ddl = pydantic_to_duckdb_ddl(SimpleModel, "simple")
         assert 'CREATE TABLE IF NOT EXISTS "simple"' in ddl
         assert '"name" VARCHAR' in ddl
-        assert '"age" INTEGER' in ddl
+        assert '"age" BIGINT' in ddl
         assert '"score" DOUBLE' in ddl
         assert '"active" BOOLEAN' in ddl
 
@@ -67,7 +68,7 @@ class TestPydanticToDuckDBDDL:
     def test_nested_struct(self):
         ddl = pydantic_to_duckdb_ddl(ModelWithNested, "with_nested")
         assert '"info" STRUCT' in ddl
-        assert '"count" INTEGER' in ddl
+        assert '"count" BIGINT' in ddl
 
     def test_ddl_is_executable(self):
         """Verify the generated DDL runs without error in DuckDB."""
@@ -163,10 +164,10 @@ class TestPydanticToDuckDBDDL:
             nested: list[Optional[int]]
 
         ddl = pydantic_to_duckdb_ddl(NullableModel, "nullable")
-        assert '"old" INTEGER' in ddl
-        assert '"new" INTEGER' in ddl
-        assert '"nested" INTEGER[]' in ddl
-        assert _python_type_to_duckdb(Optional[int]) == _python_type_to_duckdb(int | None) == "INTEGER"
+        assert '"old" BIGINT' in ddl
+        assert '"new" BIGINT' in ddl
+        assert '"nested" BIGINT[]' in ddl
+        assert _python_type_to_duckdb(Optional[int]) == _python_type_to_duckdb(int | None) == "BIGINT"
 
     def test_pep604_union_origin_on_older_python(self, monkeypatch):
         import openaivec.duckdb_ext._types as duckdb_types
@@ -181,7 +182,7 @@ class TestPydanticToDuckDBDDL:
                 Literal=typing.Literal,
             ),
         )
-        assert duckdb_types._python_type_to_duckdb(int | None) == "INTEGER"
+        assert duckdb_types._python_type_to_duckdb(int | None) == "BIGINT"
 
     def test_nonoptional_union_fails(self):
         with pytest.raises(ValueError, match="Unsupported Union"):
@@ -196,7 +197,7 @@ class TestPydanticToDuckDBDDL:
         conn = duckdb.connect(":memory:")
         conn.execute('CREATE SCHEMA "my schema"')
         ddl = pydantic_to_duckdb_ddl(outer, '"my schema"."table name"')
-        assert '"select" STRUCT("a""b" INTEGER)' in ddl
+        assert '"select" STRUCT("a""b" BIGINT)' in ddl
         conn.execute(ddl)
         conn.execute('INSERT INTO "my schema"."table name" VALUES (?, ?)', ({'a"b': 3}, "ok"))
         assert conn.execute('SELECT "field name" FROM "my schema"."table name"').fetchone() == ("ok",)
@@ -239,7 +240,7 @@ class TestPydanticToStructType:
     def test_struct_with_list(self):
         st = _pydantic_to_struct_type(ReviewResult)
         st_str = str(st)
-        assert "INTEGER" in st_str
+        assert "BIGINT" in st_str
         assert "VARCHAR[]" in st_str
 
     def test_struct_udf_field_access(self):
@@ -330,3 +331,24 @@ class TestEnumTypeMapping:
         row = conn.sql("SELECT with_enums('test').priority, with_enums('test').color").fetchone()
         assert row == (2, "green")
         conn.close()
+
+
+@pytest.mark.parametrize(
+    ("constraints", "expected"),
+    [
+        ({}, "DECIMAL(38,18)"),
+        ({"max_digits": 12, "decimal_places": 4}, "DECIMAL(12,4)"),
+        ({"decimal_places": 6}, "DECIMAL(38,6)"),
+        ({"max_digits": 8}, "DECIMAL(38,18)"),
+    ],
+)
+def test_decimal_precision_and_scale_used_in_both_mappings(constraints, expected):
+    model = create_model("Payment", amount=(Decimal, Field(**constraints)))
+    assert f'"amount" {expected}' in pydantic_to_duckdb_ddl(model, "payments")
+    assert expected in str(_pydantic_to_struct_type(model))
+
+
+def test_duckdb_decimal_precision_exceeding_limit_rejected():
+    model = create_model("Payment", amount=(Decimal, Field(max_digits=39, decimal_places=5)))
+    with pytest.raises(ValueError, match="Unsupported DuckDB decimal precision/scale"):
+        _pydantic_to_struct_type(model)

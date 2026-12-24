@@ -711,7 +711,7 @@ class OpenAIVecSeriesAccessor:
             index=self._obj.index,
         )
 
-        if self._obj.name:
+        if self._obj.name is not None:
             # If the Series has a name and all elements are dict or BaseModel, use it as the prefix for the columns
             extracted.columns = [f"{self._obj.name}_{col}" for col in extracted.columns]
         return extracted

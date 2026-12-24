@@ -172,3 +172,28 @@ def test_cosine_against_lean(contract_cases):
                 dot, (left_squared, right_squared) = moments
                 scores.append(dot / sqrt(left_squared * right_squared))
         np.testing.assert_allclose(observed.to_numpy(), scores, rtol=1e-6, err_msg=case["id"])
+
+
+@pytest.mark.parametrize("arrow", [False, True])
+@pytest.mark.parametrize(("a", "b"), [(1e20, 1e20), (1e-25, 1e-25), (1e20, 1e-25)])
+def test_similarity_preserves_float32_direction_at_extreme_scales(arrow, a, b):
+    dtype = pd.ArrowDtype(pa.list_(pa.float32(), 2)) if arrow else object
+    left = pd.Series(list(np.array([[a, a]] * 3, dtype=np.float32)), dtype=dtype)
+    right = pd.Series(list(np.array([[b, b], [-b, -b], [b, -b]], dtype=np.float32)), dtype=dtype)
+
+    with np.errstate(over="raise", under="raise"):
+        scores = pd.DataFrame({"a": left, "b": right}).ai.similarity("a", "b")
+
+    assert scores.tolist() == pytest.approx([1.0, -1.0, 0.0])
+
+
+def test_similarity_mixed_scales_preserves_inputs_and_zero_norm():
+    rows = np.array([[0, 0], [1e-25, 0], [0, 1e20], [1, 0]], dtype=np.float32)
+    original = rows.copy()
+    left = pd.Series(list(rows))
+    right = pd.Series([np.array([1.0, 0.0], dtype=np.float32)] * len(rows))
+    scores = pd.DataFrame({"a": left, "b": right}).ai.similarity("a", "b")
+
+    assert np.isnan(scores.iloc[0])
+    assert scores.iloc[1:].tolist() == pytest.approx([1, 0, 1])
+    np.testing.assert_array_equal(rows, original)

@@ -55,7 +55,7 @@ def _core() -> None:
         duckdb_ext.count_tokens_udf(conn, "smoke_tokens")
         conn.execute("INSERT INTO smoke SELECT smoke_tokens('abc')")
         result = conn.sql("SELECT size, smoke_tokens(NULL) AS null_count FROM smoke")
-        assert result.fetchall() == [(3, None)] and list(map(str, result.types)) == ["INTEGER", "BIGINT"]
+        assert result.fetchall() == [(3, None)] and list(map(str, result.types)) == ["BIGINT", "BIGINT"]
 
     backend = DuckDBCacheBackend.of()
     try:

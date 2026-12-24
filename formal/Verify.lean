@@ -269,6 +269,13 @@ private def checkCheckpoint : CommandElabM (Array Name) := do
         remaining work (rows ++ (remaining work rows).map fun id => (id, result id)) = []))
   ]
 
+open OpenAIVec.Integrations in
+private def checkDuckDBStructuredTypes : CommandElabM Name := do
+  Required.checkTheorem `OpenAIVec.Integrations `OpenAIVec.Integrations.duckdb_default_structured_types
+    (← `(scalarType .duckdb .integer = some (.atom "BIGINT") ∧
+      scalarType .duckdb .decimal = some (.atom "DECIMAL(38,18)") ∧
+      scalarType .duckdb .uuid = some (.atom "UUID")))
+
 open OpenAIVec.Integrations.EmbeddingColumns in
 private def checkEmbeddingColumns : CommandElabM (Array Name) := do
   let pin := Required.checkTheorem `OpenAIVec.Integrations
@@ -281,6 +288,20 @@ private def checkEmbeddingColumns : CommandElabM (Array Name) := do
       (← `(∀ {Value : Type} (rows : List (Option (List Value))) (start : Nat),
         ∀ offset ∈ (packFrom start rows).ends,
           start ≤ offset ∧ offset ≤ start + (packFrom start rows).values.length))
+  ]
+
+open OpenAIVec.Integrations in
+private def checkSparkLiterals : CommandElabM (Array Name) := do
+  let pin := Required.checkTheorem `OpenAIVec.Integrations
+  return #[
+    ← pin `OpenAIVec.Integrations.spark_literal_scalar_iff
+      (← `(∀ (values : List (Option SparkLiteral)) (kind : Scalar),
+        sparkLiteralScalar values = some kind ↔
+          values.filterMap id ≠ [] ∧ ∀ value ∈ values.filterMap id, value.scalar = some kind)),
+    ← pin `OpenAIVec.Integrations.spark_literal_array_schema
+      (← `(∀ (values : List (Option SparkLiteral)),
+        sqlType .spark (.optional .pep604 (.array (.sparkLiteral values))) =
+          ((sparkLiteralScalar values).bind (scalarType .spark)).map SqlType.array))
   ]
 
 open OpenAIVec.NumericResults OpenAIVec.Integrations in
@@ -418,17 +439,22 @@ private def checkPolars : CommandElabM (Array Name) := do
       (← `(∀ (request : Request) (frame : Frame) (convert : Json → Except Failure Json)
         (values : List (Option Json)) (output : Output), finish request frame convert values = .ok output →
         output.columns = frame.columns ++ [request.output] ∧ output.rows.map Prod.fst = frame.rows)),
-    ← pin `OpenAIVec.Polars.namespace_collision_leaves_both_unchanged
-      (← `(∀ dataFrameTaken lazyFrameTaken : Bool, (dataFrameTaken || lazyFrameTaken) = true →
-        register dataFrameTaken lazyFrameTaken = ((dataFrameTaken, lazyFrameTaken), some .namespaceTaken))),
+    ← pin `OpenAIVec.Polars.namespace_collision_leaves_slots_unchanged
+      (← `(∀ (slots : NamespaceSlots), (slots.dataFrame || slots.lazyFrame || slots.series) = true →
+        register slots = (slots, some .namespaceTaken))),
     ← pin `OpenAIVec.Polars.free_namespaces_install_together
-      (← `(register false false = ((true, true), none))),
+      (← `(∀ (strict : Bool), registerAccessors ⟨false, false, false⟩ ⟨false, false, false⟩ strict =
+        ⟨⟨true, true, true⟩, ⟨true, true, true⟩, none, none⟩)),
     ← pin `OpenAIVec.Polars.sync_conflict_aborts_registration
-      (← `(∀ (ai aio : Bool × Bool), (ai.1 || ai.2) = true →
-        registerAccessors ai aio = ⟨ai, aio, some .namespaceTaken, none⟩)),
+      (← `(∀ (ai aio : NamespaceSlots) (strict : Bool), (ai.dataFrame || ai.lazyFrame || ai.series) = true →
+        registerAccessors ai aio strict = ⟨ai, aio, some .namespaceTaken, none⟩)),
     ← pin `OpenAIVec.Polars.async_conflict_keeps_sync_registration
-      (← `(∀ (aio : Bool × Bool), (aio.1 || aio.2) = true →
-        registerAccessors (false, false) aio = ⟨(true, true), aio, none, some .namespaceTaken⟩)),
+      (← `(∀ (aio : NamespaceSlots), (aio.dataFrame || aio.lazyFrame || aio.series) = true →
+        registerAccessors ⟨false, false, false⟩ aio false = ⟨⟨true, true, true⟩, aio, none, some .namespaceTaken⟩)),
+    ← pin `OpenAIVec.Polars.async_conflict_as_error_leaves_namespaces_unchanged
+      (← `(∀ (aio : NamespaceSlots), (aio.dataFrame || aio.lazyFrame || aio.series) = true →
+        registerAccessors ⟨false, false, false⟩ aio true =
+          ⟨⟨false, false, false⟩, aio, some .warningAsError, none⟩)),
     ← pin `OpenAIVec.Polars.Async.reachable_bound
       (← `(∀ (limit : Nat) (rows : List Row) (events : List Async.Event),
         (Async.run limit rows events).running.length ≤ limit)),
@@ -484,7 +510,9 @@ run_cmd do
   required := required ++ (← checkProvider)
   required := required ++ (← checkAdaptive)
   required := required ++ (← checkCheckpoint)
+  required := required.push (← checkDuckDBStructuredTypes)
   required := required ++ (← checkEmbeddingColumns)
+  required := required ++ (← checkSparkLiterals)
   required := required ++ (← checkNumericResults)
   required := required ++ (← checkResponseContracts)
   required := required ++ (← checkPolars)
@@ -527,9 +555,11 @@ run_cmd do
         ("PROVIDER", OpenAIVec.Provider.cases),
         ("ADAPT", OpenAIVec.Adaptive.cases),
         ("CHECKPOINT", OpenAIVec.Checkpoint.cases),
+        ("DUCKDB-STRUCT-001", OpenAIVec.Integrations.duckdbStructuredTypeCases),
         ("EMBED-COLUMN-001", OpenAIVec.Integrations.EmbeddingColumns.cases),
         ("COSINE", OpenAIVec.NumericResults.Cosine.cases),
         ("SPARK_NUMERIC", OpenAIVec.NumericResults.Spark.cases),
+        ("SPARK_LITERAL", OpenAIVec.Integrations.sparkLiteralCases),
         ("EMBEDDING_RESULTS", OpenAIVec.NumericResults.Embeddings.cases),
         ("PARSE", OpenAIVec.ResponseContracts.parseCases),
         ("INFERRED-CACHE", OpenAIVec.ResponseContracts.recordCases),
