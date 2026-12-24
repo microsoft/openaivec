@@ -75,6 +75,12 @@ comparisons run in verification CI instead; `slow` and `requires_api` tests are
 deselected. No coverage service, provider credentials, or percentage gate is
 required.
 
+The initial `main` baseline at
+[`58a5b54`](https://github.com/microsoft/openaivec/commit/58a5b54ddb1b41930806548838f732c047437e7b)
+on Linux x86-64, Python 3.11, and coverage.py 7.18.0 was **94.2% line coverage**
+(4,232/4,491) and **86.1% branch coverage** (1,081/1,256). This is a comparison
+point, not a threshold.
+
 ```bash
 uv sync --locked --python 3.11 --all-extras --dev
 reports="$(mktemp -d)"
