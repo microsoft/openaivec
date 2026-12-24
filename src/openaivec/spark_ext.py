@@ -546,9 +546,12 @@ def _python_type_to_spark(python_type):
             return _python_type_to_spark(non_none_args[0])
         raise ValueError(f"Unsupported Union type: {python_type}")
 
-    # For Literal types - treat as StringType since Spark doesn't have enum types
     elif origin is Literal:
-        return StringType()
+        # Spark fields are nullable. Compare exact types because bool subclasses int.
+        kinds = {type(value) for value in get_args(python_type) if value is not None}
+        if len(kinds) != 1 or not kinds <= {bool, int, str}:
+            raise ValueError(f"Unsupported Literal type: {python_type}")
+        return _python_type_to_spark(kinds.pop())
 
     # For Enum types - also treat as StringType since Spark doesn't have enum types
     elif hasattr(python_type, "__bases__") and Enum in python_type.__bases__:
@@ -611,8 +614,10 @@ def _pydantic_to_spark_schema(model: type[BaseModel]) -> StructType:
         if field.exclude or getattr(field, "exclude_if", None) is not None:
             raise ValueError(f"Spark cannot represent excluded field {model.__name__}.{field_name}")
         field_type = field.annotation
-        # Use outer_type_ to correctly handle types like Optional
-        spark_type = _python_type_to_spark(field_type)
+        try:
+            spark_type = _python_type_to_spark(field_type)
+        except ValueError as exc:
+            raise ValueError(f"Spark field {model.__name__}.{field_name}: {exc}") from exc
         # Set nullable to True (adjust logic as needed)
         fields.append(StructField(field_name, spark_type, nullable=True))
     return StructType(fields)

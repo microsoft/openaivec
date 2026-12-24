@@ -6,6 +6,7 @@ from json import dumps
 from re import escape
 from threading import Lock
 from types import SimpleNamespace
+from typing import Literal
 from unittest.mock import patch
 
 import pandas as pd
@@ -291,3 +292,42 @@ def test_local_spark_numeric_range_error(spark_session, numeric_udf):
     frame = spark_session.createDataFrame([(payload,)], ["value"]).coalesce(1)
     with pytest.raises(PythonException, match=r"'nested\.ids\[0\]'.*signed 64-bit"):
         frame.select(probe("value")).collect()
+
+
+@pytest.mark.parametrize("safecheck", [False, True])
+def test_literal_types_survive_arrow_round_trip(safecheck):
+    class Detail(BaseModel):
+        flags: list[Literal[True, False]]
+        label: Literal["ok", "no"]
+
+    class Row(BaseModel):
+        code: Literal[0, 1] | None
+        detail: Detail
+
+    schema = spark_ext._pydantic_to_spark_schema(Row)
+    predictions = [
+        Row(code=0, detail=Detail(flags=[False], label="no")),
+        Row(code=1, detail=Detail(flags=[True, False], label="ok")),
+        Row(code=None, detail=Detail(flags=[], label="ok")),
+        None,
+    ]
+    frame = spark_ext._structured_response_frame(predictions, schema, pd.RangeIndex(len(predictions)))
+    rows = _arrow_round_trip(frame, schema, safecheck)
+    assert schema.simpleString() == "struct<code:bigint,detail:struct<flags:array<boolean>,label:string>>"
+    assert rows == [row.model_dump() if row is not None else {"code": None, "detail": None} for row in predictions]
+
+
+def test_mixed_literal_rejected_with_field_name():
+    class Row(BaseModel):
+        code: Literal[False, 1]
+
+    with pytest.raises(ValueError, match=r"Row\.code.*Literal"):
+        spark_ext.responses_udf("extract", response_format=Row, model_name="test")
+
+
+def test_unsupported_literal_rejected_at_registration():
+    class Row(BaseModel):
+        payload: Literal[b"bytes"]
+
+    with pytest.raises(ValueError, match=r"Row\.payload.*Literal"):
+        spark_ext.responses_udf("extract", response_format=Row, model_name="test")
