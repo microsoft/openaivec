@@ -65,8 +65,8 @@ round trip. The package metadata excludes the unsupported versions.
 
 ### Compare deterministic Python coverage
 
-The locked suite reports line and branch coverage of `src/openaivec` on PRs and
-`main`. Compare `coverage.json` in the `python-coverage-<commit>` artifacts using
+The deterministic suite reports line and branch coverage of `src/openaivec` on
+PRs and `main`. Compare `coverage.json` in the `python-coverage-<commit>` artifacts using
 the same Python version, lock, and test selector. Review module-level changes and
 the missing lines and branches in the job summary, especially where behavior
 changed. PR runs on GitHub use the prospective merge commit. The summary records
@@ -75,10 +75,10 @@ comparisons run in verification CI instead; `slow` and `requires_api` tests are
 deselected. No coverage service, provider credentials, or percentage gate is
 required.
 
-The initial `main` baseline at
+The initial `main` coverage baseline at
 [`58a5b54`](https://github.com/microsoft/openaivec/commit/58a5b54ddb1b41930806548838f732c047437e7b)
 on Linux x86-64, Python 3.11, and coverage.py 7.18.0 was **94.2% line coverage**
-(4,232/4,491) and **86.1% branch coverage** (1,081/1,256). This is a comparison
+(4,208/4,468) and **86.0% branch coverage** (1,080/1,256). This is a comparison
 point, not a threshold.
 
 For the offline Spark tests, CI uses Java 17 and the locked Python interpreter
@@ -98,7 +98,7 @@ python3 .github/scripts/python-coverage-summary.py "$reports/coverage.json" "$re
 ## Publishing a package release
 
 Once the intended changes are merged into `main`, create and push a `vX.Y.Z`
-tag pointing to that commit. The PyPI workflow runs Ruff, `uv run ty check`,
+release tag pointing to that commit. The PyPI workflow runs Ruff, `uv run ty check`,
 and the full test suite on Python 3.11 and 3.12. The `integration` environment must provide
 `OPENAI_API_KEY` for the full suite; the `pypi` environment supplies the
 trusted-publishing configuration. Both a tag push and a manual dispatch must
@@ -124,7 +124,8 @@ If a tagged publish fails because the workflow itself needs repair, do not
 move or re-create the tag. Merge the workflow fix into `main`, then manually
 run **Publish to PyPI** from `main`, providing the existing `release_tag` and
 its full `expected_commit` (from `git rev-list -n 1 vX.Y.Z`). The manual run
-revalidates that exact tagged commit before publishing. After successfully
+uses the workflow commit on `main` for its workflow and helper scripts, but
+revalidates and builds the exact release commit. After successfully
 uploading the distributions, it also removes assets with a mismatched package
 version from a previously incomplete GitHub Release. Do not retry a publish
 that already succeeded on PyPI; PyPI does not permit replacing distributions.
@@ -165,3 +166,6 @@ python3 .github/scripts/release_artifacts.py verify "$work" v0.0.0 "$revision"
 | CI-G14 | declaration audit | The check of imported model declarations, including required theorem names, types, and permitted axioms. | Publishing, Lean verification |
 | CI-G15 | fresh kernel replay | Rechecking `Verify` and its transitive imports in an empty Lean kernel environment. | Publishing, Lean verification |
 | CI-G16 | Python conformance | Required Python comparisons against Lean-generated cases, with missing or skipped comparisons rejected. | Publishing, Lean verification |
+| CI-G17 | workflow commit | The commit supplying workflow definitions and their helper scripts. It can differ from the release commit on manual dispatch. | Publishing |
+| CI-G18 | deterministic suite | The locked suite filtered by `not slow and not requires_api`, without live provider calls or the generated Lean fixtures. | Python coverage |
+| CI-G19 | coverage baseline | The line and branch counts measured on a named `main` commit with a recorded environment and test selector; a comparison point, not a threshold. | Python coverage |
