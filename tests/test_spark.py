@@ -33,6 +33,8 @@ def test_similarity_udf_offline_delegates_vector_validation_and_math():
     floats = pd.Series([np.array([1.0, 0.0], dtype=np.float32)])
     assert udf.returnType == FloatType()
     assert udf.func(integers, integers).tolist() == pytest.approx([1.0])
+    extremes = pd.Series([np.array([size, 0.0], dtype=np.float32) for size in (1e20, 1e-25)])
+    assert udf.func(extremes, extremes).tolist() == pytest.approx([1.0, 1.0])
     assert udf.func(floats, floats).tolist() == pytest.approx([1.0])
     with pytest.raises(ValueError, match="dimension"):
         udf.func(pd.Series([[1]]), pd.Series([[1, 1]]))
