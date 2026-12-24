@@ -15,7 +15,7 @@ from openaivec._provider import CONTAINER
 from openaivec._responses import BatchResponses
 from openaivec._retry import RetryPolicy
 from openaivec._schema import SchemaInferenceInput, SchemaInferenceOutput, SchemaInferer
-from openaivec.pandas_ext._common import _embeddings_to_series, _extract_value
+from openaivec.pandas_ext._common import _embeddings_to_series, _extract_value, _preserve_nullable_ints
 
 
 @pd.api.extensions.register_series_accessor("ai")
@@ -706,10 +706,18 @@ class OpenAIVecSeriesAccessor:
         Returns:
             pandas.DataFrame: Expanded representation.
         """
-        extracted = pd.DataFrame(
-            self._obj.map(lambda x: _extract_value(x, self._obj.name)).tolist(),
-            index=self._obj.index,
-        )
+        records = self._obj.map(lambda x: _extract_value(x, self._obj.name)).tolist()
+        extracted = pd.DataFrame(records, index=self._obj.index)
+
+        for col in extracted.columns:
+            if not pd.api.types.is_float_dtype(extracted[col].dtype):
+                continue
+            raw = [record[col] if col in record else None for record in records]
+            preserved = _preserve_nullable_ints(raw)
+            if preserved is None:
+                continue
+            dtype = object if isinstance(preserved, list) else None
+            extracted[col] = pd.Series(preserved, index=self._obj.index, dtype=dtype)
 
         if self._obj.name is not None:
             # If the Series has a name and all elements are dict or BaseModel, use it as the prefix for the columns

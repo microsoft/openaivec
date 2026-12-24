@@ -235,3 +235,60 @@ class TestSeriesSync:
         result2 = sample_series.ai.responses("translate to French", batch_size=batch_size, show_progress=False)
         assert len(result1) == len(result2) == len(sample_series)
         assert result1.index.equals(result2.index)
+
+
+@pytest.mark.parametrize("missing", [None, {}, {"other": "x"}])
+def test_series_extract_preserves_int64_ids_with_missing(missing):
+    ids_input = [2**53, 2**53 + 1]
+    series = pd.Series([{"id": ids_input[0]}, {"id": ids_input[1]}, missing], name="item")
+    ids = series.ai.extract()["item_id"]
+    assert str(ids.dtype) == "Int64"
+    assert [int(v) for v in ids[:2]] == ids_input
+    assert ids.nunique() == 2
+    assert ids.isna().tolist() == [False, False, True]
+
+
+def test_series_extract_preserves_int_ranges_and_non_int_dtypes():
+    i64_pair = [2**63 - 2, 2**63 - 1]
+    i64 = pd.Series([{"id": i64_pair[0]}, {"id": i64_pair[1]}, None], name="item").ai.extract()["item_id"]
+    assert str(i64.dtype) == "Int64" and [int(v) for v in i64[:2]] == i64_pair
+
+    u64_pair = [2**63, 2**63 + 1]
+    u64 = pd.Series([{"id": u64_pair[0]}, {"id": u64_pair[1]}, None], name="item").ai.extract()["item_id"]
+    assert str(u64.dtype) == "UInt64" and [int(v) for v in u64[:2]] == u64_pair
+
+    mixed_sign = pd.Series([{"id": -1}, {"id": 2**63}, None], name="item").ai.extract()["item_id"]
+    assert (
+        mixed_sign.dtype == object
+        and list(mixed_sign[:2]) == [-1, 2**63]
+        and mixed_sign.isna().tolist() == [False, False, True]
+    )
+
+    big_pair = [2**64, 2**64 + 1]
+    big = pd.Series([{"id": big_pair[0]}, {"id": big_pair[1]}, None], name="item").ai.extract()["item_id"]
+    assert big.dtype == object and list(big[:2]) == big_pair and big.isna().tolist() == [False, False, True]
+
+    flags = pd.Series([{"ok": True}, {"ok": False}, None], name="item").ai.extract()["item_ok"]
+    assert str(flags.dtype) != "Int64" and flags.isna().tolist() == [False, False, True]
+
+    floats = pd.Series([{"v": 1}, {"v": 2.5}, None], name="item").ai.extract()["item_v"]
+    assert pd.api.types.is_float_dtype(floats.dtype)
+
+    all_missing = pd.Series([{"v": None}, None], name="item").ai.extract()["item_v"]
+    assert all_missing.isna().all()
+
+
+def test_series_extract_preserves_int64_ids_with_pydantic_and_duplicate_index():
+    class Item(BaseModel):
+        id: int
+
+    values = [2**63 - 2, 2**63 - 1]
+    series = pd.Series([Item(id=values[0]), Item(id=values[1]), None], index=["a", "a", "b"], name="item")
+    extracted = series.ai.extract()
+    assert list(extracted.index) == ["a", "a", "b"]
+    ids = extracted["item_id"]
+    assert (
+        str(ids.dtype) == "Int64"
+        and [int(v) for v in ids[:2]] == values
+        and ids.isna().tolist() == [False, False, True]
+    )

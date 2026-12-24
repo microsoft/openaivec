@@ -139,3 +139,38 @@ def _extract_value(x, series_name):
         f"The value '{x}' in the series '{series_name}' is not a dict or BaseModel. Returning an empty dict."
     )
     return {}
+
+
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+_UINT64_MAX = (1 << 64) - 1
+
+
+def _is_missing_scalar(value: object) -> bool:
+    return value is None or value is pd.NA or (isinstance(value, (float, np.floating)) and bool(np.isnan(value)))
+
+
+def _preserve_nullable_ints(values: list[object]) -> pd.api.extensions.ExtensionArray | list[int | None] | None:
+    """Restore nullable integer arrays when DataFrame inference would coerce large ints to float64."""
+    normalized: list[int | None] = []
+    min_val: int | None = None
+    max_val: int | None = None
+
+    for value in values:
+        if _is_missing_scalar(value):
+            normalized.append(None)
+            continue
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+            return None
+        ivalue = int(value)
+        normalized.append(ivalue)
+        min_val = ivalue if min_val is None else min(min_val, ivalue)
+        max_val = ivalue if max_val is None else max(max_val, ivalue)
+
+    if min_val is None or max_val is None:
+        return None
+    if min_val >= _INT64_MIN and max_val <= _INT64_MAX:
+        return pd.array(normalized, dtype="Int64")
+    if min_val >= 0 and max_val <= _UINT64_MAX:
+        return pd.array(normalized, dtype="UInt64")
+    return normalized
