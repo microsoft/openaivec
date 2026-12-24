@@ -1,12 +1,13 @@
 import asyncio
 import json
+import threading
 from threading import Event
 from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 from openai import AsyncOpenAI, OpenAI
-from pydantic import BaseModel, create_model
+from pydantic import BaseModel, PrivateAttr, create_model
 
 from openaivec import pandas_ext
 from openaivec._cache import AsyncBatchCache, BatchCache, DuckDBCacheBackend
@@ -331,3 +332,48 @@ async def test_parse_cache_isolates_mutable_models(monkeypatch, tmp_path, asynch
     finally:
         if backend is not None:
             backend.close()
+
+
+class _LockedDetail(BaseModel):
+    note: str
+    items: list[str]
+    _guard: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+
+
+class _LockedItem(BaseModel):
+    text: str
+    tags: list[str]
+    detail: _LockedDetail
+    _guard: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_parse_cache_isolates_models_with_unpicklable_private_attrs(monkeypatch, asynchronous):
+    expected = {"text": "OK", "tags": ["t1"], "detail": {"note": "n1", "items": ["i1"]}}
+    calls: list[list[str]] = []
+
+    def provider(**kwargs):
+        rows = json.loads(kwargs["input"])["user_messages"]
+        calls.append([row["body"] for row in rows])
+        body = [{"id": row["id"], "body": expected} for row in rows]
+        return SimpleNamespace(output_parsed=kwargs["text_format"].model_validate({"assistant_messages": body}))
+
+    _install_parse(monkeypatch, provider, {})
+    cache = AsyncBatchCache(batch_size=0) if asynchronous else BatchCache(batch_size=0)
+    first = await _parse(asynchronous, pd.Series(["x", "x"]), "Summarize", cache, _LockedItem)
+    assert calls == [["x"]] and [r.model_dump() for r in first] == [expected, expected]
+    assert first.iloc[0] is not first.iloc[1] and first.iloc[0]._guard is not first.iloc[1]._guard
+    assert (
+        first.iloc[0].detail is not first.iloc[1].detail
+        and first.iloc[0].detail._guard is not first.iloc[1].detail._guard
+    )
+    first.iloc[0].text = "edited"
+    first.iloc[0].tags.append("changed")
+    first.iloc[0].detail.items.append("changed-item")
+    assert first.iloc[1].model_dump() == expected
+    hit = await _parse(asynchronous, pd.Series(["x"]), "Summarize", cache, _LockedItem)
+    assert calls == [["x"]] and hit.iloc[0].model_dump() == expected
+    assert hit.iloc[0] is not first.iloc[1] and hit.iloc[0]._guard is not first.iloc[1]._guard
+    assert (
+        hit.iloc[0].detail is not first.iloc[1].detail and hit.iloc[0].detail._guard is not first.iloc[1].detail._guard
+    )

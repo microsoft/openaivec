@@ -104,9 +104,15 @@ def _parse_scope(
 
 
 def _copy_parse_value(value: T | None) -> T | None:
-    if isinstance(value, BaseModel):
+    if not isinstance(value, BaseModel):
+        return value
+    try:
         return cast(T, value.model_copy(deep=True))
-    return value
+    except TypeError:
+        model_cls = type(value)
+        exclude = set(model_cls.model_computed_fields) or None
+        data = value.model_dump(mode="python", by_alias=True, round_trip=True, warnings=False, exclude=exclude)
+        return cast(T, model_cls.model_validate(data))
 
 
 def _restore_parse_types(model: type[T], values: list[T | None]) -> list[T | None]:
