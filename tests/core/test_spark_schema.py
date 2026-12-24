@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pandas as pd
 import pyarrow as pa
 import pytest
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, create_model, field_validator
 
 pytest.importorskip("pyspark")
 from pyspark.errors import PythonException
@@ -171,19 +171,8 @@ def test_local_spark_schema_transport(spark_session):
     assert [row.out.asDict() for row in rows] == [{"is_": "já", "en": "yes"}, {"is_": None, "en": None}]
 
 
-@pytest.fixture
-def numeric_udf():
-    class Nested(BaseModel):
-        id: int
-        ids: list[int | None]
-        amounts: list[float]
-
-    class Numeric(BaseModel):
-        id: int | None
-        amount: float
-        nested: Nested | None = None
-
-    udf = spark_ext.responses_udf("extract numeric fields", response_format=Numeric, model_name="test")
+def _stub_structured_udf(response_format):
+    udf = spark_ext.responses_udf("extract fields", response_format=response_format, model_name="test")
     worker = udf.func
 
     def run(parts: Iterator[pd.Series]) -> Iterator[pd.DataFrame]:
@@ -197,6 +186,21 @@ def numeric_udf():
             yield from worker(parts)
 
     return run, udf.returnType
+
+
+@pytest.fixture
+def numeric_udf():
+    class Nested(BaseModel):
+        id: int
+        ids: list[int | None]
+        amounts: list[float]
+
+    class Numeric(BaseModel):
+        id: int | None
+        amount: float
+        nested: Nested | None = None
+
+    return _stub_structured_udf(Numeric)
 
 
 def _numeric_payloads():
@@ -294,27 +298,46 @@ def test_local_spark_numeric_range_error(spark_session, numeric_udf):
         frame.select(probe("value")).collect()
 
 
-@pytest.mark.parametrize("safecheck", [False, True])
-def test_literal_types_survive_arrow_round_trip(safecheck):
+@pytest.fixture
+def literal_responses():
     class Detail(BaseModel):
-        flags: list[Literal[True, False]]
+        flags: list[Literal[True, False, None]]
         label: Literal["ok", "no"]
 
     class Row(BaseModel):
         code: Literal[0, 1] | None
-        detail: Detail
+        detail: Detail | None
 
-    schema = spark_ext._pydantic_to_spark_schema(Row)
     predictions = [
         Row(code=0, detail=Detail(flags=[False], label="no")),
-        Row(code=1, detail=Detail(flags=[True, False], label="ok")),
+        Row(code=1, detail=Detail(flags=[True, None, False], label="ok")),
         Row(code=None, detail=Detail(flags=[], label="ok")),
+        Row(code=1, detail=None),
         None,
     ]
+    expected = [row.model_dump() if row is not None else {"code": None, "detail": None} for row in predictions]
+    return Row, predictions, expected
+
+
+@pytest.mark.parametrize("safecheck", [False, True])
+def test_literal_types_survive_arrow_round_trip(literal_responses, safecheck):
+    model, predictions, expected = literal_responses
+    schema = spark_ext._pydantic_to_spark_schema(model)
     frame = spark_ext._structured_response_frame(predictions, schema, pd.RangeIndex(len(predictions)))
     rows = _arrow_round_trip(frame, schema, safecheck)
     assert schema.simpleString() == "struct<code:bigint,detail:struct<flags:array<boolean>,label:string>>"
-    assert rows == [row.model_dump() if row is not None else {"code": None, "detail": None} for row in predictions]
+    assert rows == expected
+
+
+@pytest.mark.spark
+def test_local_spark_literal_round_trip(spark_session, literal_responses):
+    model, predictions, expected = literal_responses
+    run, schema = _stub_structured_udf(model)
+    probe = spark_ext.pandas_udf(returnType=schema)(run)
+    inputs = [(row.model_dump_json() if row is not None else "",) for row in predictions]
+    frame = spark_session.createDataFrame(inputs, ["value"]).coalesce(1)
+    rows = frame.select(probe("value").alias("out")).collect()
+    assert [row.out.asDict(recursive=True) for row in rows] == expected
 
 
 def test_mixed_literal_rejected_with_field_name():
@@ -331,3 +354,44 @@ def test_unsupported_literal_rejected_at_registration():
 
     with pytest.raises(ValueError, match=r"Row\.payload.*Literal"):
         spark_ext.responses_udf("extract", response_format=Row, model_name="test")
+
+
+@pytest.mark.parametrize(
+    ("annotation", "reason"),
+    [
+        (Literal[False, 0], "Unsupported Literal type"),
+        (Literal[b"bytes"], "Unsupported Literal type"),
+        (Literal[-9223372036854775809, 0], "signed 64-bit"),
+        (Literal[0, 9223372036854775808], "signed 64-bit"),
+    ],
+)
+def test_nested_literal_rejected_at_registration(annotation, reason):
+    detail = create_model("Detail", codes=(list[annotation] | None, ...))
+    row = create_model("Row", details=(list[detail], ...))
+    with pytest.raises(ValueError, match=rf"Row\.details\[\]\.codes\[\].*{reason}"):
+        spark_ext.responses_udf("extract", response_format=row, model_name="test")
+
+
+def test_spark_literals_against_lean(contract_cases):
+    for case in contract_cases["SPARK_LITERAL"]:
+        choices = [item["bytes"].encode() if isinstance(item, dict) else item for item in case["choices"]]
+        annotation = Literal[tuple(choices)]
+        detail = create_model("Detail", codes=(list[annotation] | None, ...))
+        row = create_model("Row", details=(detail, ...))
+        expected = case["expected"]
+        if expected is None:
+            with pytest.raises(ValueError, match=r"Row\.details\.codes\[\].*Literal"):
+                spark_ext.responses_udf("extract", response_format=row, model_name="test")
+            continue
+
+        schema = spark_ext.responses_udf("extract", response_format=row, model_name="test").returnType
+        codes = schema["details"].dataType["codes"].dataType
+        assert type(codes.elementType).__name__ == expected, case["id"]
+        inputs = [{"details": {"codes": choices}}, {"details": {"codes": None}}]
+        predictions = [row.model_validate(payload) for payload in inputs] + [None]
+        frame = spark_ext._structured_response_frame(predictions, schema, pd.RangeIndex(len(predictions)))
+        for safecheck in (False, True):
+            assert _arrow_round_trip(frame, schema, safecheck) == [*inputs, {"details": None}], (
+                case["id"],
+                safecheck,
+            )

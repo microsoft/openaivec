@@ -525,33 +525,41 @@ def setup_entra_id(
     )
 
 
-def _python_type_to_spark(python_type):
+def _is_signed_long(value: object) -> bool:
+    return type(value) is int and -(2**63) <= value < 2**63
+
+
+def _python_type_to_spark(python_type, path: str | None = None) -> DataType:
     origin = get_origin(python_type)
+    location = f"Spark field {path}: " if path is not None else ""
 
     # Unwrap Annotated[T, ...] and map the underlying type T.
     if origin is Annotated:
         annotated_type = get_args(python_type)[0]
-        return _python_type_to_spark(annotated_type)
+        return _python_type_to_spark(annotated_type, path)
 
     # For list types (e.g., list[int])
     if origin is list:
         # Retrieve the inner type and recursively convert it
         inner_type = get_args(python_type)[0]
-        return ArrayType(_python_type_to_spark(inner_type))
+        return ArrayType(_python_type_to_spark(inner_type, f"{path}[]" if path is not None else None))
 
     elif origin in (Union, UnionType):
         args = get_args(python_type)
         non_none_args = [arg for arg in args if arg is not type(None)]
         if len(args) == 2 and len(non_none_args) == 1:
-            return _python_type_to_spark(non_none_args[0])
-        raise ValueError(f"Unsupported Union type: {python_type}")
+            return _python_type_to_spark(non_none_args[0], path)
+        raise ValueError(f"{location}Unsupported Union type: {python_type}")
 
     elif origin is Literal:
-        # Spark fields are nullable. Compare exact types because bool subclasses int.
-        kinds = {type(value) for value in get_args(python_type) if value is not None}
+        values = [value for value in get_args(python_type) if value is not None]
+        kinds = {type(value) for value in values}
         if len(kinds) != 1 or not kinds <= {bool, int, str}:
-            raise ValueError(f"Unsupported Literal type: {python_type}")
-        return _python_type_to_spark(kinds.pop())
+            raise ValueError(f"{location}Unsupported Literal type: need one non-null kind (int, bool, or str)")
+        kind = kinds.pop()
+        if kind is int and not all(_is_signed_long(value) for value in values):
+            raise ValueError(f"{location}Literal choices must fit a signed 64-bit integer")
+        return _python_type_to_spark(kind, path)
 
     # For Enum types - also treat as StringType since Spark doesn't have enum types
     elif hasattr(python_type, "__bases__") and Enum in python_type.__bases__:
@@ -559,7 +567,7 @@ def _python_type_to_spark(python_type):
 
     # For nested Pydantic models (to be treated as Structs)
     elif isinstance(python_type, type) and issubclass(python_type, BaseModel):
-        return _pydantic_to_spark_schema(python_type)
+        return _pydantic_to_spark_schema(python_type, path)
 
     # Basic type mapping
     elif python_type is int:
@@ -571,7 +579,7 @@ def _python_type_to_spark(python_type):
     elif python_type is bool:
         return BooleanType()
     else:
-        raise ValueError(f"Unsupported type: {python_type}")
+        raise ValueError(f"{location}Unsupported type: {python_type}")
 
 
 class _ModelPickler(cloudpickle.CloudPickler):
@@ -608,17 +616,14 @@ def _worker_model(model: type[BaseModel]) -> type[BaseModel]:
         raise TypeError("Spark cannot serialize the response model and its validators") from exc
 
 
-def _pydantic_to_spark_schema(model: type[BaseModel]) -> StructType:
+def _pydantic_to_spark_schema(model: type[BaseModel], path: str | None = None) -> StructType:
+    parent = path if path is not None else model.__name__
     fields = []
     for field_name, field in model.model_fields.items():
+        field_path = f"{parent}.{field_name}"
         if field.exclude or getattr(field, "exclude_if", None) is not None:
-            raise ValueError(f"Spark cannot represent excluded field {model.__name__}.{field_name}")
-        field_type = field.annotation
-        try:
-            spark_type = _python_type_to_spark(field_type)
-        except ValueError as exc:
-            raise ValueError(f"Spark field {model.__name__}.{field_name}: {exc}") from exc
-        # Set nullable to True (adjust logic as needed)
+            raise ValueError(f"Spark cannot represent excluded field {field_path}")
+        spark_type = _python_type_to_spark(field.annotation, field_path)
         fields.append(StructField(field_name, spark_type, nullable=True))
     return StructType(fields)
 
@@ -648,7 +653,7 @@ def _validate_long_fields(value: object, data_type: DataType, path: str = "") ->
     if value is None:
         return
     if isinstance(data_type, LongType):
-        if type(value) is not int or not -(2**63) <= value < 2**63:
+        if not _is_signed_long(value):
             raise ValueError(f"Spark field {path!r} must be a signed 64-bit integer.")
     elif isinstance(data_type, StructType) and isinstance(value, dict):
         for field in data_type:

@@ -422,6 +422,26 @@
     ]
   },
   {
+    "id": "SPARK_LITERAL",
+    "issue": 320,
+    "proofs": [
+      "OpenAIVec.Integrations.spark_literal_scalar_iff",
+      "OpenAIVec.Integrations.spark_literal_array_schema"
+    ],
+    "implementation": ["src/openaivec/spark_ext.py"],
+    "test": "tests/core/test_spark_schema.py::test_spark_literals_against_lean",
+    "cases": [
+      "spark-literal-integer",
+      "spark-literal-boolean",
+      "spark-literal-string",
+      "spark-literal-mixed",
+      "spark-literal-unsupported",
+      "spark-literal-null-only",
+      "spark-literal-below-minimum",
+      "spark-literal-above-maximum"
+    ]
+  },
+  {
     "id": "EMBEDDING_RESULTS",
     "issue": 301,
     "proofs": [
