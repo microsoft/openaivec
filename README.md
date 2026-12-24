@@ -597,6 +597,8 @@ We welcome contributions! Please:
 2. Add or update tests when you change code.
 3. Run formatting and tests before opening a PR.
 
+See the [contributors list](docs/contributor-guide.md#contributors) for project credits.
+
 Install dev deps with Python 3.11 or newer:
 
 ```bash
