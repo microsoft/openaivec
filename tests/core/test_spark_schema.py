@@ -18,6 +18,7 @@ pytest.importorskip("pyspark")
 from pyspark.errors import PythonException
 from pyspark.serializers import CloudPickleSerializer
 from pyspark.sql.pandas.serializers import ArrowStreamPandasUDFSerializer
+from pyspark.worker import wrap_pandas_batch_iter_udf
 
 from openaivec import PreparedTask, spark_ext
 from openaivec._schema.spec import EnumSpec, FieldSpec, ObjectSpec, _build_model
@@ -222,8 +223,9 @@ def _arrow_round_trip(batch, schema, safecheck):
     serializer = ArrowStreamPandasUDFSerializer(
         timezone="UTC", safecheck=safecheck, assign_cols_by_name=True, df_for_struct=True, arrow_cast=True
     )
+    worker = wrap_pandas_batch_iter_udf(lambda: iter([batch]), schema, {})
     output = BytesIO()
-    serializer.dump_stream(iter([(batch, schema)]), output)
+    serializer.dump_stream(worker(), output)
     with pa.ipc.open_stream(output.getvalue()[4:]) as reader:
         return reader.read_all().column(0).to_pylist()
 
