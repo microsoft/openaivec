@@ -2,7 +2,9 @@ import asyncio
 import base64
 import json
 import os
+from dataclasses import replace
 from logging import Handler, StreamHandler, basicConfig
+from threading import get_ident
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -19,28 +21,126 @@ _h: Handler = StreamHandler()
 basicConfig(handlers=[_h], level="DEBUG")
 
 
-@pytest.mark.parametrize("wrapper", [BatchResponses, AsyncBatchResponses])
-@pytest.mark.parametrize("use_factory", [False, True])
-@pytest.mark.parametrize("structured", [False, True])
-def test_response_wrapper_repr_before_first_use(wrapper, use_factory, structured):
-    class Summary(BaseModel):
-        text: str
+class _ReprResult(BaseModel):
+    value: str
+
+
+@pytest.mark.parametrize("wrapper_type", [BatchResponses, AsyncBatchResponses])
+@pytest.mark.parametrize("constructor", ["direct", "of", "of_task"])
+@pytest.mark.parametrize("response_format", [str, _ReprResult])
+def test_wrapper_repr_does_not_access_the_provider(wrapper_type, constructor, response_format):
+    from openaivec import PreparedTask
 
     client = Mock()
-    construct = wrapper.of if use_factory else wrapper
-    kwargs = {"response_format": Summary} if structured else {}
-    responses = construct(client=client, model_name="test", system_message="Summarize", **kwargs)
+    client.__repr__ = Mock(side_effect=AssertionError("repr inspected the client"))
+    instruction = "confidential instructions"
+    options = {"extra_headers": {"Authorization": "confidential option"}}
+    format_kwargs = {} if response_format is str else {"response_format": response_format}
+    if constructor == "direct":
+        wrapper = wrapper_type(client, "deployment", instruction, api_kwargs=options, **format_kwargs)
+    elif constructor == "of":
+        wrapper = wrapper_type.of(client, "deployment", instruction, **format_kwargs, **options)
+    else:
+        wrapper = wrapper_type.of_task(client, "deployment", PreparedTask(instruction, response_format), **options)
 
-    display = repr(responses)
-    assert wrapper.__name__ in display
-    assert "Summarize" not in display
+    rendered = repr(wrapper)
+    assert wrapper_type.__name__ in rendered and "deployment" in rendered
+    assert f"response_format={response_format.__name__!r}" in rendered
+    assert "confidential" not in rendered
     assert not client.mock_calls
 
 
+@pytest.mark.parametrize("wrapper_type", [BatchResponses, AsyncBatchResponses])
+def test_wrapper_repr_does_not_run_response_format_hooks(wrapper_type, monkeypatch):
+    class FormatType(type(BaseModel)):
+        pass
+
+    class Result(BaseModel, metaclass=FormatType):
+        value: str
+
+    wrapper = wrapper_type(Mock(), "deployment", "Summarize", response_format=Result)
+    unexpected_access = Mock(side_effect=AssertionError("repr invoked the response format metaclass"))
+    with monkeypatch.context() as patch:
+        patch.setattr(FormatType, "__getattribute__", unexpected_access)
+        patch.setattr(FormatType, "__repr__", unexpected_access)
+        rendered = repr(wrapper)
+
+    assert "response_format='Result'" in rendered
+    assert not unexpected_access.mock_calls
+
+
 class TestResponseTokenPlanning:
+    def test_exact_token_boundary_uses_dispatched_envelope(self):
+        encoding = tiktoken.get_encoding("o200k_base")
+        limits = ResponseLimits(
+            encoding_name="o200k_base", expected_output_tokens_per_item=48, validation_feedback_tokens=13
+        )
+        inputs = ['短い "🦊"\n\x00\\', " deuxième"]
+        parse = Mock(return_value=SimpleNamespace(output_parsed=None))
+        client = SimpleNamespace(responses=SimpleNamespace(parse=parse))
+
+        def predict(budget):
+            parse.reset_mock()
+            wrapper = BatchResponses.of(
+                client, "test", "Echo.", batch_size=0, limits=budget, max_validation_retries=1, max_output_tokens=80
+            )
+            assert wrapper.parse(inputs) == [None, None]
+            return [call.kwargs for call in parse.call_args_list]
+
+        def measure(call):
+            return (
+                len(encoding.encode_ordinary(call["input"]))
+                + len(encoding.encode_ordinary(call["instructions"]))
+                + len(
+                    encoding.encode_ordinary(json.dumps(call["text_format"].model_json_schema(), separators=(",", ":")))
+                )
+                + max(call["max_output_tokens"], 48 * len(json.loads(call["input"])["user_messages"]))
+                + 32
+                + 13
+            )
+
+        (whole,) = predict(limits)
+        exact = measure(whole)
+        assert [x["input"] for x in predict(replace(limits, max_request_tokens=exact))] == [whole["input"]]
+        split = predict(replace(limits, max_request_tokens=exact - 1))
+        assert len(split) == 2 and max(map(measure, split)) < exact
+        assert [m["body"] for call in split for m in json.loads(call["input"])["user_messages"]] == inputs
+
+    def test_planner_token_work_does_not_scale_with_growing_prefixes(self, monkeypatch):
+        encoding = tiktoken.get_encoding("o200k_base")
+        chars = 0
+
+        def count_work(text):
+            nonlocal chars
+            chars += len(text)
+            return encoding.encode_ordinary(text)
+
+        monkeypatch.setattr(tiktoken, "get_encoding", lambda _: SimpleNamespace(encode_ordinary=count_work))
+        messages = [Message[str](id=i, body="hello world " * 100 + str(i)) for i in range(128)]
+        limits = ResponseLimits(encoding_name="o200k_base")
+        assert _plan_response_batches(messages, "test", "summarize", str, limits, 3, {}) == [messages]
+        assert chars < 3 * len(Request(user_messages=messages).model_dump_json())
+
+    @pytest.mark.asyncio
+    async def test_async_planning_does_not_run_on_event_loop(self, monkeypatch):
+        loop_id = get_ident()
+        planner_threads = []
+
+        def plan(*args, **kwargs):
+            planner_threads.append(get_ident())
+            return _plan_response_batches(*args, **kwargs)
+
+        monkeypatch.setattr(_responses, "_plan_response_batches", plan)
+        parse = AsyncMock(return_value=SimpleNamespace(output_parsed=None))
+        client = AsyncBatchResponses.of(
+            SimpleNamespace(responses=SimpleNamespace(parse=parse)), "gpt-4.1-mini", "Echo."
+        )
+        assert await client.parse(["input"]) == [None]
+        assert len(planner_threads) == 1 and planner_threads[0] != loop_id
+
     @pytest.mark.asyncio
     async def test_every_sync_and_async_request_fits_measured_token_budget(self):
-        inputs = ["one " * 300, "short", "two " * 230, "short"]
+        inputs = ["one " * 300, '短い "🦊"\n\x00\\', "two " * 230, '短い "🦊"\n\x00\\']
         limits = ResponseLimits(
             max_request_tokens=900,
             max_inputs=3,
@@ -101,7 +201,7 @@ class TestResponseTokenPlanning:
             measured_cost = (
                 len(encoding.encode_ordinary(call["instructions"]))
                 + len(encoding.encode_ordinary(json.dumps(schema, separators=(",", ":"))))
-                + len(encoding.encode_ordinary(json.dumps(request, ensure_ascii=False, separators=(",", ":"))))
+                + len(encoding.encode_ordinary(call["input"]))
                 + max(70, limits.expected_output_tokens_per_item * len(request["user_messages"]))
                 + limits.validation_feedback_tokens
                 + 32
@@ -339,6 +439,30 @@ class TestResponseTokenPlanning:
                 0,
                 {"max_output_tokens": invalid_cap},
             )
+
+
+def test_response_budget_against_lean(monkeypatch, contract_cases):
+    def count(text):
+        return range(len(text.replace("},{", "|"))) if text.startswith('{"user_messages":[') else range(0)
+
+    monkeypatch.setattr(tiktoken, "get_encoding", lambda _: SimpleNamespace(encode_ordinary=count))
+    for case in contract_cases["RESP-BUDGET"]:
+        config = case["budget"]
+        limits = ResponseLimits(
+            max_request_tokens=config["maxTokens"],
+            max_inputs=config["maxItems"],
+            expected_output_tokens_per_item=config["expectedPerItem"],
+            validation_feedback_tokens=config["feedbackReserve"],
+            encoding_name="o200k_base",
+        )
+        messages = [Message[str](id=i, body=body) for i, body in enumerate(case["rows"])]
+        options = {"max_output_tokens": config["outputCap"]}
+        if case["batches"] is None:
+            with pytest.raises(ValueError, match="Response input ID 0 exceeds"):
+                _plan_response_batches(messages, "test", "", str, limits, 1, options)
+        else:
+            batches = _plan_response_batches(messages, "test", "", str, limits, 1, options)
+            assert [[message.id for message in batch] for batch in batches] == case["batches"]
 
 
 def _build_validation_error() -> ValidationError:

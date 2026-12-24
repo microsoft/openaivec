@@ -100,11 +100,13 @@ async def test_series_aio_parse_with_cache_forwards_api_kwargs_to_schema_inferen
         cache,
         response_format=str,
         multimodal=False,
-        *,
         max_validation_retries=3,
         retry_policy=None,
-        **api_kwargs,
+        api_kwargs=None,
+        *,
+        scoped=False,
     ):
+        assert scoped
         captured["responses_kwargs"] = dict(api_kwargs)
         captured["max_validation_retries"] = max_validation_retries
         captured["responses_retry_policy"] = retry_policy
@@ -113,7 +115,7 @@ async def test_series_aio_parse_with_cache_forwards_api_kwargs_to_schema_inferen
         return pd.Series(["ok"] * len(self._obj), index=self._obj.index, name=self._obj.name)
 
     monkeypatch.setattr(pandas_ext.AsyncOpenAIVecSeriesAccessor, "infer_schema", fake_infer_schema)
-    monkeypatch.setattr(pandas_ext.AsyncOpenAIVecSeriesAccessor, "responses_with_cache", fake_responses_with_cache)
+    monkeypatch.setattr(pandas_ext.AsyncOpenAIVecSeriesAccessor, "_responses_with_cache", fake_responses_with_cache)
 
     series = pd.Series(["a", "b"])
     cache = pandas_ext.AsyncBatchCache[str, str](batch_size=2, max_concurrency=1, show_progress=False)

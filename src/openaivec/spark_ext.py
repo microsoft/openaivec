@@ -154,8 +154,10 @@ from pyspark.sql.types import (
     ArrayType,
     BooleanType,
     DataType,
+    DoubleType,
     FloatType,
     IntegerType,
+    LongType,
     StringType,
     StructField,
     StructType,
@@ -558,9 +560,9 @@ def _python_type_to_spark(python_type):
 
     # Basic type mapping
     elif python_type is int:
-        return IntegerType()
+        return LongType()
     elif python_type is float:
-        return FloatType()
+        return DoubleType()
     elif python_type is str:
         return StringType()
     elif python_type is bool:
@@ -635,6 +637,39 @@ def _dump_struct(x: BaseModel | None) -> dict:
     if not isinstance(row, dict) or row.keys() != type(x).model_fields.keys():
         raise ValueError("Serialized response fields do not match the declared Spark struct")
     return row
+
+
+def _validate_long_fields(value: object, data_type: DataType, path: str = "") -> None:
+    if value is None:
+        return
+    if isinstance(data_type, LongType):
+        if type(value) is not int or not -(2**63) <= value < 2**63:
+            raise ValueError(f"Spark field {path!r} must be a signed 64-bit integer.")
+    elif isinstance(data_type, StructType) and isinstance(value, dict):
+        for field in data_type:
+            _validate_long_fields(value.get(field.name), field.dataType, f"{path}.{field.name}" if path else field.name)
+    elif isinstance(data_type, ArrayType) and isinstance(value, list):
+        for index, item in enumerate(value):
+            _validate_long_fields(item, data_type.elementType, f"{path}[{index}]")
+
+
+def _structured_response_frame(
+    predictions: list[BaseModel | None], schema: StructType, index: pd.Index
+) -> pd.DataFrame:
+    rows = [_dump_struct(prediction) for prediction in predictions]
+    for row in rows:
+        _validate_long_fields(row, schema)
+    return pd.DataFrame(
+        {
+            field.name: pd.Series(
+                [row.get(field.name) for row in rows],
+                index=index,
+                dtype="Int64" if isinstance(field.dataType, LongType) else None,
+            )
+            for field in schema
+        },
+        index=index,
+    )
 
 
 def _pandas_udf(return_type: DataType) -> Callable[[Callable[..., object]], UserDefinedFunction]:
@@ -732,7 +767,9 @@ def responses_udf(
         - **Structured output**: Spark must be able to serialize the Pydantic
           class and its validators. Install modules referenced by the class on
           every worker at the same revision as the driver. Struct fields use
-          Python names, including when the API uses aliases.
+          Python names, including when the API uses aliases. Integers must fit in
+          a signed 64-bit ``LongType`` and floats use ``DoubleType``, including
+          within nested structs and arrays.
         - **Multimodal**: Local file paths are not accessible from executors.
           Use HTTP(S) URLs or pre-encoded data URIs when ``multimodal=True``.
     """
@@ -773,11 +810,7 @@ def responses_udf(
                     multimodal=multimodal,
                 )
                 predictions = await batch_client.parse(part.tolist())
-                return pd.DataFrame(
-                    [_dump_struct(prediction) for prediction in predictions],
-                    index=part.index,
-                    columns=columns,
-                )
+                return _structured_response_frame(predictions, spark_schema, part.index)
 
             async def cleanup() -> None:
                 try:
@@ -1234,6 +1267,9 @@ def count_tokens_udf() -> UserDefinedFunction:
 
 def similarity_udf() -> UserDefinedFunction:
     """Create a pandas-UDF that computes cosine similarity between embedding vectors.
+
+    Both input columns must contain one-dimensional numeric vectors of a common
+    length. Incompatible dimensions fail the UDF; zero-norm pairs have no score.
 
     Returns:
         UserDefinedFunction: A Spark pandas UDF that takes two embedding vector columns

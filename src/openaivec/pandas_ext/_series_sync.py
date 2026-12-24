@@ -66,7 +66,22 @@ class OpenAIVecSeriesAccessor:
         Returns:
             pandas.Series: Series whose values are instances of ``response_format``.
         """
+        return self._responses_with_cache(
+            instructions, cache, response_format, multimodal, max_validation_retries, retry_policy, api_kwargs
+        )
 
+    def _responses_with_cache(
+        self,
+        instructions: str,
+        cache: BatchCache[str, ResponseFormat | None],
+        response_format: type[ResponseFormat],
+        multimodal: bool,
+        max_validation_retries: int,
+        retry_policy: RetryPolicy | None,
+        api_kwargs: dict,
+        *,
+        scoped: bool = False,
+    ) -> pd.Series:
         client: BatchResponses = BatchResponses(
             client=CONTAINER.resolve(OpenAI),
             model_name=CONTAINER.resolve(ResponsesModelName).value,
@@ -79,7 +94,9 @@ class OpenAIVecSeriesAccessor:
             multimodal=multimodal,
         )
 
-        return pd.Series(client.parse(self._obj.tolist()), index=self._obj.index, name=self._obj.name)
+        inputs = self._obj.tolist()
+        results = client._parse(inputs, scoped=True) if scoped else client.parse(inputs)
+        return pd.Series(results, index=self._obj.index, name=self._obj.name)
 
     def responses(
         self,
@@ -462,14 +479,15 @@ class OpenAIVecSeriesAccessor:
         else:
             resolved_response_format = response_format
 
-        return self.responses_with_cache(
+        return self._responses_with_cache(
             instructions=schema.inference_prompt if schema else instructions,
             cache=cache,
             response_format=resolved_response_format,
             multimodal=multimodal,
             max_validation_retries=max_validation_retries,
             retry_policy=retry_policy,
-            **api_kwargs,
+            api_kwargs=api_kwargs,
+            scoped=True,
         )
 
     def parse(

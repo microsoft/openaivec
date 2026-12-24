@@ -62,6 +62,16 @@ def test_aiohttp_dependency_excludes_missing_timeout_exceptions():
     assert not dependency.specifier.contains("3.9.3")
 
 
+def test_duckdb_dependency_requires_extension_apis():
+    dependency = next(
+        requirement for entry in requires("openaivec") or [] if (requirement := Requirement(entry)).name == "duckdb"
+    )
+
+    assert dependency.marker is None
+    assert not dependency.specifier.contains("1.4.0")
+    assert dependency.specifier.contains("1.4.1")
+
+
 @pytest.mark.parametrize(
     ("package_name", "vulnerable_version", "patched_version"),
     [
