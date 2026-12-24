@@ -1,7 +1,5 @@
 """Synchronous pandas DataFrame accessor (``.ai``)."""
 
-from typing import cast
-
 import numpy as np
 import pandas as pd
 
@@ -588,9 +586,9 @@ class OpenAIVecDataFrameAccessor:
     def similarity(self, col1: str, col2: str) -> pd.Series:
         """Compute cosine similarity between two columns containing embedding vectors.
 
-        This method calculates the cosine similarity between vectors stored in
-        two columns of the DataFrame. The vectors should be numpy arrays or
-        array-like objects that support dot product operations.
+        Both columns must contain one-dimensional numeric vectors of a common
+        length. A pair with a zero-norm vector yields ``NaN``. Empty input
+        yields an empty Series.
 
         Example:
             ```python
@@ -607,16 +605,20 @@ class OpenAIVecDataFrameAccessor:
 
         Returns:
             pandas.Series: Series containing cosine similarity scores between
-                corresponding vectors in col1 and col2, with values ranging
-                from -1 to 1, where 1 indicates identical direction.
+                corresponding rows, preserving the original index.
+
+        Raises:
+            ValueError: If numeric rows are not one-dimensional or dimensions differ.
+            TypeError: If a name identifies multiple columns, or vector rows or
+                coordinates are null or nonnumeric.
         """
-        try:
-            left = _embedding_series_to_matrix(cast(pd.Series, self._obj[col1]))
-            right = _embedding_series_to_matrix(cast(pd.Series, self._obj[col2]))
-            if left.shape != right.shape:
-                raise ValueError("Incompatible embedding dimensions")
-        except Exception as exc:
-            raise TypeError("Both columns must contain numeric vectors with consistent dimensions.") from exc
+        left_column, right_column = self._obj[col1], self._obj[col2]
+        if not isinstance(left_column, pd.Series) or not isinstance(right_column, pd.Series):
+            raise TypeError("Each vector column name must identify a single column.")
+        left = _embedding_series_to_matrix(left_column)
+        right = _embedding_series_to_matrix(right_column)
+        if left.shape != right.shape:
+            raise ValueError("Both vector columns must have the same dimensions.")
 
         numerator = np.einsum("ij,ij->i", left, right)
         denominator = np.linalg.norm(left, axis=1) * np.linalg.norm(right, axis=1)

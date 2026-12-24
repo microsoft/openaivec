@@ -2,7 +2,7 @@
 
 import logging
 from collections.abc import Hashable
-from typing import Any, TypeVar, cast  # noqa: F401 – cast re-exported for sub-modules
+from typing import TypeVar, cast  # noqa: F401 – cast re-exported for sub-modules
 
 import duckdb
 import numpy as np
@@ -67,31 +67,54 @@ def _embeddings_to_series(
 
 
 def _embedding_series_to_matrix(series: pd.Series) -> NDArray[np.floating]:
-    """Return a floating-point matrix with one row per embedding.
+    """Extract a rectangular floating-point matrix without crossing row boundaries.
 
-    Keep float embeddings in their original precision. Promote integers
-    before computing dot products so multiplication cannot wrap around.
+    A contiguous fixed-size Arrow float32 column can be used without copying.
+    Integer values are widened before any dot products or norms are evaluated.
+
+    Args:
+        series (pd.Series): Series of embedding vectors.
+
+    Returns:
+        NDArray[np.floating]: 2D matrix of shape ``(n_rows, dim)``.
     """
     if series.empty:
-        return np.empty((0, 0), dtype=np.float32)
-    if hasattr(series, "array") and hasattr(series.array, "_pa_array"):
-        chunk = cast(Any, series.array)._pa_array.combine_chunks()
+        return np.empty((0, 0))
+
+    array = series.array
+    if isinstance(array, pd.arrays.ArrowExtensionArray):
+        chunks = array.__arrow_array__()
+        chunk = chunks.chunk(0) if chunks.num_chunks == 1 else chunks.combine_chunks()
         if chunk.null_count:
-            raise ValueError("Missing embedding vector")
-        if not pa.types.is_fixed_size_list(chunk.type):
-            lengths = chunk.value_lengths().to_numpy()
-            if not np.all(lengths == lengths[0]):
-                raise ValueError("Inconsistent embedding dimensions")
-        matrix = chunk.flatten().to_numpy(zero_copy_only=False).reshape(len(chunk), -1)
+            raise TypeError("Vector rows cannot be null.")
+        if isinstance(chunk, pa.FixedSizeListArray):
+            dim = chunk.type.list_size
+        elif isinstance(chunk, (pa.ListArray, pa.LargeListArray)):
+            lengths = np.diff(chunk.offsets.to_numpy())
+            dim = int(lengths[0])
+            if not np.all(lengths == dim):
+                raise ValueError("Vector rows must have consistent dimensions.")
+        else:
+            raise TypeError("An Arrow vector column must contain lists.")
+        flat = chunk.flatten()
+        if flat.null_count:
+            raise TypeError("Vector coordinates cannot be null.")
+        matrix = flat.to_numpy(zero_copy_only=False).reshape(len(series), dim)
     else:
-        matrix = np.stack(series.tolist())
-    if matrix.ndim != 2:
-        raise ValueError("Expected one-dimensional embedding vectors")
-    if np.issubdtype(matrix.dtype, np.integer) or matrix.dtype == np.bool_:
+        rows = [np.asarray(row) for row in series]
+        if any(row.dtype.kind not in "biuf" for row in rows):
+            raise TypeError("Vector coordinates must be real numbers.")
+        if any(row.ndim != 1 for row in rows):
+            raise ValueError("Each vector row must be one-dimensional.")
+        if any(row.size != rows[0].size for row in rows):
+            raise ValueError("Vector rows must have consistent dimensions.")
+        matrix = np.stack(rows)
+
+    if matrix.dtype.kind in "biu":
         return matrix.astype(np.float64)
-    if not np.issubdtype(matrix.dtype, np.floating):
-        raise TypeError("Expected numeric embedding vectors")
-    return matrix
+    if matrix.dtype.kind != "f":
+        raise TypeError("Vector coordinates must be real numbers.")
+    return matrix.astype(np.result_type(matrix.dtype, np.float32), copy=False)
 
 
 def _extract_value(x, series_name):

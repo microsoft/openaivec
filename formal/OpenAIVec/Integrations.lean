@@ -522,8 +522,8 @@ def scalarType : Engine → Scalar → Option SqlType
   | .duckdb, .uuid => some (.atom "UUID")
   | .duckdb, .dictionary => some (.atom "JSON")
   | .spark, .text | .spark, .literal => some (.atom "StringType")
-  | .spark, .integer => some (.atom "IntegerType")
-  | .spark, .floating => some (.atom "FloatType")
+  | .spark, .integer => some (.atom "LongType")
+  | .spark, .floating => some (.atom "DoubleType")
   | .spark, .boolean => some (.atom "BooleanType")
   | .spark, _ => none
 

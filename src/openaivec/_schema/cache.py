@@ -1,0 +1,127 @@
+import json
+import pickle
+from hashlib import sha256
+from threading import Lock
+from typing import Any, TypeVar
+from uuid import uuid4
+from weakref import WeakKeyDictionary
+
+from pydantic import BaseModel, ConfigDict, TypeAdapter
+
+from openaivec._schema.spec import ObjectSpec, _build_model, _InferredModel
+
+__all__ = []
+
+_INFERRED_RECORD_PREFIX = b"\0openaivec:inferred:"
+_PARSE_SCOPE_PREFIX = "\0openaivec:parse:v1:"
+_EXPLICIT_MODEL_TOKENS: WeakKeyDictionary[type[BaseModel], str] = WeakKeyDictionary()
+_EXPLICIT_MODEL_LOCK = Lock()
+
+T = TypeVar("T")
+
+
+class _InferredRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    version: int
+    object_spec: str
+    schema_digest: str
+    value: dict[str, Any]
+
+
+def _digest(value: object) -> str:
+    encoded = json.dumps(value, separators=(",", ":")).encode("ascii")
+    return sha256(encoded).hexdigest()
+
+
+def _inferred_spec(model: type) -> str | None:
+    if issubclass(model, _InferredModel):
+        return model.__dict__.get("_object_spec_json")
+    return None
+
+
+def _pack_inferred(value: object) -> bytes | None:
+    spec = _inferred_spec(type(value))
+    if not isinstance(value, _InferredModel) or spec is None:
+        return None
+    dump = value.model_dump(mode="json", warnings=False)
+    type(value).model_validate_json(json.dumps(dump), strict=True)
+    encoded = json.dumps(
+        {"version": 1, "object_spec": spec, "schema_digest": _digest(type(value).model_json_schema()), "value": dump},
+        separators=(",", ":"),
+    ).encode("ascii")
+    return _INFERRED_RECORD_PREFIX + encoded
+
+
+def _unpack_inferred(blob: bytes, models: dict[str, tuple[type[BaseModel], str]]) -> BaseModel:
+    record = _InferredRecord.model_validate_json(blob[len(_INFERRED_RECORD_PREFIX) :])
+    if record.version != 1:
+        raise ValueError(f"Unsupported inferred cache record version: {record.version}")
+    if record.object_spec not in models:
+        model = _build_model(ObjectSpec.model_validate_json(record.object_spec))
+        models[record.object_spec] = (model, _digest(model.model_json_schema()))
+    model, schema = models[record.object_spec]
+    if schema != record.schema_digest:
+        raise ValueError("Inferred cache record does not match the reconstructed schema")
+    return model.model_validate_json(json.dumps(record.value), strict=True)
+
+
+def _explicit_model_token(model: type[BaseModel], *, persistent: bool) -> str | tuple[str, str]:
+    if persistent:
+        try:
+            pickle.dumps(model)
+        except (pickle.PicklingError, AttributeError) as error:
+            raise TypeError(
+                "Explicit response models must be picklable for DuckDB caching; "
+                "use an importable model or a memory cache"
+            ) from error
+        return model.__module__, model.__qualname__
+
+    # Validators are not necessarily represented in JSON Schema.
+    with _EXPLICIT_MODEL_LOCK:
+        if model not in _EXPLICIT_MODEL_TOKENS:
+            _EXPLICIT_MODEL_TOKENS[model] = uuid4().hex
+        return _EXPLICIT_MODEL_TOKENS[model]
+
+
+def _parse_scope(
+    model: type,
+    instructions: str,
+    model_name: str,
+    *,
+    multimodal: bool,
+    persistent: bool,
+) -> str:
+    if isinstance(model, type) and issubclass(model, BaseModel):
+        if _inferred_spec(model) is None:
+            identity = ("explicit", _explicit_model_token(model, persistent=persistent))
+        else:
+            identity = ("inferred",)
+    else:
+        identity = ("type",)
+    schema = TypeAdapter(model).json_schema()
+    return _PARSE_SCOPE_PREFIX + _digest((identity, schema, instructions, model_name, multimodal)) + ":"
+
+
+def _restore_parse_types(model: type[T], values: list[T | None]) -> list[T | None]:
+    if not isinstance(model, type) or _inferred_spec(model) is None:
+        return values
+    adapter: TypeAdapter[T] = TypeAdapter(model)
+    schema = adapter.json_schema()
+    converted: dict[int, T] = {}
+    checked: set[type] = set()
+    result: list[T | None] = []
+    for value in values:
+        if value is None or type(value) is model:
+            result.append(value)
+            continue
+        if not isinstance(value, _InferredModel):
+            raise ValueError("Cached value does not belong to the resolved inferred schema")
+        if type(value) not in checked:
+            if type(value).model_json_schema() != schema:
+                raise ValueError("Cached value does not belong to the resolved inferred schema")
+            checked.add(type(value))
+        if id(value) not in converted:
+            converted[id(value)] = adapter.validate_json(json.dumps(value.model_dump(mode="json")), strict=True)
+        result.append(converted[id(value)])
+    return result

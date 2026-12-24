@@ -1,10 +1,11 @@
 import asyncio
 import os
 
+import numpy as np
 import pandas as pd
 import pytest
 from pydantic import BaseModel
-from pyspark.sql.types import ArrayType, FloatType, IntegerType, StringType, StructField, StructType
+from pyspark.sql.types import ArrayType, DoubleType, FloatType, LongType, StringType, StructField, StructType
 
 from openaivec._model import PreparedTask
 from openaivec._provider import _build_client_kwargs, set_default_registrations
@@ -26,9 +27,31 @@ from openaivec.spark_ext import (
 from openaivec.task import nlp
 
 
-def test_similarity_udf_rejects_broadcast_dimensions():
-    with pytest.raises(TypeError, match="consistent dimensions"):
-        similarity_udf().func(pd.Series([[1]]), pd.Series([[1, 1]]))
+def test_similarity_udf_offline_delegates_vector_validation_and_math():
+    udf = similarity_udf()
+    integers = pd.Series([np.array([100, 100], dtype=np.int8)])
+    floats = pd.Series([np.array([1.0, 0.0], dtype=np.float32)])
+    assert udf.returnType == FloatType()
+    assert udf.func(integers, integers).tolist() == pytest.approx([1.0])
+    assert udf.func(floats, floats).tolist() == pytest.approx([1.0])
+    with pytest.raises(ValueError, match="dimension"):
+        udf.func(pd.Series([[1]]), pd.Series([[1, 1]]))
+    with pytest.raises(TypeError):
+        udf.func(pd.Series(["invalid"], dtype=object), floats)
+
+
+@pytest.mark.spark
+def test_similarity_udf(spark_session):
+    spark_session.udf.register("similarity", similarity_udf())
+    vectors = spark_session.createDataFrame([([0.1, 0.2, 0.3],), ([0.4, 0.5, 0.6],), ([0.7, 0.8, 0.9],)], ["vector"])
+
+    scores = vectors.selectExpr("similarity(vector, vector) AS score").collect()
+
+    assert [row.score for row in scores] == pytest.approx([1.0, 1.0, 1.0])
+
+
+def test_embedding_udf_retains_float32_array_schema():
+    assert embeddings_udf(model_name="test").returnType == ArrayType(FloatType())
 
 
 @pytest.mark.spark
@@ -216,28 +239,6 @@ class TestSparkUDFs:
         df_pandas = result_df.toPandas()
         assert df_pandas.shape == (3, 2)
 
-    def test_similarity_udf(self):
-        """Test similarity_udf functionality."""
-        self.spark.udf.register("similarity", similarity_udf())
-
-        df = self.spark.createDataFrame(
-            [
-                (1, [0.1, 0.2, 0.3]),
-                (2, [0.4, 0.5, 0.6]),
-                (3, [0.7, 0.8, 0.9]),
-            ],
-            ["id", "vector"],
-        )
-        df.createOrReplaceTempView("vectors")
-        result_df = self.spark.sql(
-            """
-            SELECT id, similarity(vector, vector) as similarity_score
-            FROM vectors
-            """
-        )
-        df_pandas = result_df.toPandas()
-        assert df_pandas.shape == (3, 2)
-
     def test_infer_schema(self):
         """Test infer_schema functionality."""
         # Create a sample table with example data
@@ -393,13 +394,13 @@ class TestSchemaMapping:
 
         expected = StructType(
             [
-                StructField("id", IntegerType(), True),
+                StructField("id", LongType(), True),
                 StructField("name", StringType(), True),
-                StructField("values", ArrayType(FloatType(), True), True),
+                StructField("values", ArrayType(DoubleType(), True), True),
                 StructField(
                     "inner",
                     StructType(
-                        [StructField("inner_id", IntegerType(), True), StructField("description", StringType(), True)]
+                        [StructField("inner_id", LongType(), True), StructField("description", StringType(), True)]
                     ),
                     True,
                 ),
@@ -425,7 +426,7 @@ class TestSchemaMapping:
 
         schema = _pydantic_to_spark_schema(IntModel)
         assert len(schema.fields) == 1
-        assert schema.fields[0].dataType == IntegerType()
+        assert schema.fields[0].dataType == LongType()
 
         # Test float type
         class FloatModel(BaseModel):
@@ -433,21 +434,21 @@ class TestSchemaMapping:
 
         schema = _pydantic_to_spark_schema(FloatModel)
         assert len(schema.fields) == 1
-        assert schema.fields[0].dataType == FloatType()
+        assert schema.fields[0].dataType == DoubleType()
 
     def test_nullable_annotation_spellings(self):
         from typing import Optional
 
         from openaivec.spark_ext import _python_type_to_spark
 
-        assert _python_type_to_spark(Optional[int]) == _python_type_to_spark(int | None) == IntegerType()
+        assert _python_type_to_spark(Optional[int]) == _python_type_to_spark(int | None) == LongType()
 
         class NullableModel(BaseModel):
             legacy: Optional[int]
             modern: int | None
 
         schema = _pydantic_to_spark_schema(NullableModel)
-        assert [field.dataType for field in schema.fields] == [IntegerType(), IntegerType()]
+        assert [field.dataType for field in schema.fields] == [LongType(), LongType()]
 
     def test_rejects_nonoptional_union(self):
         from openaivec.spark_ext import _python_type_to_spark
@@ -460,7 +461,7 @@ class TestSchemaMapping:
 
         # Python 3.14 aliases typing.Union to types.UnionType; older versions do not.
         monkeypatch.setattr(spark_ext, "Union", object())
-        assert spark_ext._python_type_to_spark(int | None) == IntegerType()
+        assert spark_ext._python_type_to_spark(int | None) == LongType()
         with pytest.raises(ValueError, match="Unsupported Union"):
             spark_ext._python_type_to_spark(int | str)
 

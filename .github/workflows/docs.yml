@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - ".github/workflows/docs.yml"
+      - ".github/workflows/verify-contracts.yml"
+      - ".github/scripts/verify-contracts.sh"
       - "README.md"
       - "docs/**"
       - "formal/**"
@@ -21,6 +23,8 @@ on:
       - "v*.*.*"
     paths:
       - ".github/workflows/docs.yml"
+      - ".github/workflows/verify-contracts.yml"
+      - ".github/scripts/verify-contracts.sh"
       - "README.md"
       - "docs/**"
       - "formal/**"
@@ -41,13 +45,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  verify:
+    uses: ./.github/workflows/verify-contracts.yml
+    with:
+      revision: ${{ github.sha }}
+
   build:
+    needs: verify
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.verify.outputs.revision }}
           persist-credentials: false
 
       - name: Install uv
@@ -56,48 +67,22 @@ jobs:
           enable-cache: true
           python-version: "3.11"
 
-      - name: Install pinned Lean toolchain
-        run: |
-          set -euo pipefail
-          toolchain="$(cat formal/lean-toolchain)"
-          test "$toolchain" = "leanprover/lean4:v4.36.0"
-          version="${toolchain#leanprover/lean4:v}"
-          release="lean-${version}-linux"
-          archive="$RUNNER_TEMP/$release.tar.zst"
-          curl --fail --location --retry 3 \
-            "https://github.com/leanprover/lean4/releases/download/v${version}/$release.tar.zst" \
-            --output "$archive"
-          echo "2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb  $archive" | sha256sum --check
-          tar --zstd -xf "$archive" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/$release/bin" >> "$GITHUB_PATH"
-
       - name: Install dependencies via uv
         run: uv sync --frozen --group docs --extra polars
 
-      - name: Audit Lean statements and compare required cases with Python
-        env:
-          OPENAIVEC_THEOREM_REPORT: ${{ runner.temp }}/openaivec-theorems.json
-          OPENAIVEC_TASK_CONFORMANCE: ${{ runner.temp }}/openaivec-task-conformance.json
-          OPENAIVEC_INTEGRATIONS_CONFORMANCE: ${{ runner.temp }}/openaivec-integrations-conformance.json
-          OPENAIVEC_EXECUTION_CONFORMANCE: ${{ runner.temp }}/openaivec-execution-conformance.json
-          OPENAIVEC_CONTRACT_CASES: ${{ runner.temp }}/openaivec-contracts.json
+      - name: Download contract evidence from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.verify.outputs.evidence_id }}
+          path: ${{ runner.temp }}/verified-contracts
+          merge-multiple: true
+
+      - name: Render audited contract evidence
         run: |
           set -euo pipefail
-          (
-            cd formal
-            lake build OpenAIVec Verify
-            lake env lean -DwarningAsError=true Verify.lean
-            lake env leanchecker --fresh -v Verify
-          )
-          uv run --frozen --group docs --extra polars python -m formal.check_contracts
-          python formal/render_docs.py "$OPENAIVEC_THEOREM_REPORT" --evidence "$RUNNER_TEMP/verified-contracts.json"
-
-      - name: Save contract evidence
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: verified-contracts
-          path: ${{ runner.temp }}/verified-contracts.json
-          if-no-files-found: error
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          evidence="$RUNNER_TEMP/verified-contracts"
+          python formal/render_docs.py "$evidence/theorems.json" --evidence "$evidence/verified-contracts.json"
 
       - name: Build with uv
         run: uv run --frozen --group docs --extra polars mkdocs build --strict -d site

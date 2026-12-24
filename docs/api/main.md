@@ -70,13 +70,16 @@ unchanged until results are consumed. Optional retention limits evict the
 least recently used entries after the last active call exits. Each successful
 map touches each distinct key once in first-occurrence order. For example,
 `[1, 2, 1]` returns three results and retains key `2` at capacity one.
-`DuckDBCacheBackend` supports reuse across successive processes or sessions through a DuckDB
-file, with typed keys and serialized values. Open only cache data you
-trust. Cache keys do not include the client, model, prompt, schema, or other API
-settings. Isolate caches by operation and settings. Call `clear()` (or await it
-on an async cache) only after processing finishes. Clear removes persistent cache
-rows too. Call the DuckDB backend's `close()` to close its connection while
-retaining persisted rows.
+`DuckDBCacheBackend` supports reuse across successive processes through a DuckDB
+file. Inferred Pydantic values are stored as versioned data, then rebuilt and
+revalidated when read. Other supported values retain their pickle format; open
+only cache files you trust. Incompatible records raise an error instead of
+silently causing new provider calls. If entries are incompatible or you roll
+back to a version without the inferred-value format, choose a new cache table.
+Isolate caches by operation and settings; core wrappers do not put those
+settings in the key. Call `clear()` (or await it on an async cache) only after
+processing finishes. Clear removes persistent cache rows too. Call the DuckDB
+backend's `close()` to close its connection while retaining persisted rows.
 
 ## Core Classes
 
@@ -104,7 +107,10 @@ instructions, generated structured-output schema, a 32-token framing allowance,
 256 expected output tokens per item, and a 256-token validation-feedback
 allowance when validation corrections are enabled.
 `batch_size=None` remains adaptive; fixed sizes and nonpositive sizes also
-respect the request budget. An oversized single text input raises `ValueError`
+respect the request budget. Per-row estimates guide batch sizing, but the
+planner counts the complete serialized envelope before accepting each batch.
+Validation corrections count the amended instructions against the same budget.
+An oversized single text input raises `ValueError`
 before any requests for that cache chunk are sent. Results preserve IDs, order,
 and cache deduplication across request splits. Parsed results must include each
 request ID exactly once. Invalid IDs enter the validation correction path, and

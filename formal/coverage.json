@@ -1,7 +1,7 @@
 [
   {
     "title": "Batching, caching, and Responses",
-    "contract": "Deduplication preserves first occurrence order. Successful results align to input positions, and malformed result counts or row IDs are rejected. Recovery completes owned work before waiting for another owner. Cache chunks and provider requests have separate bounds. Benchmark notebooks contain historical measurements.",
+    "contract": "Deduplication preserves first occurrence order. Successful results align to input positions, and malformed result counts or row IDs are rejected. Recovery completes owned work before waiting for another owner. Cache chunks and provider requests have separate bounds. Benchmark notebooks contain historical measurements. Text requests must fit the exact request estimate, and a correction counts amended instructions in place of the feedback reserve. Python tests also check that the wrapper representation does not access the provider.",
     "sources": [
       "README.md",
       "docs/index.md",
@@ -26,17 +26,20 @@
       "OpenAIVec.Execution.exact_ids_reject_missing_or_unknown",
       "OpenAIVec.Execution.parsed_result_follows_request_order",
       "OpenAIVec.Execution.exact_ids_from_equal_length_and_set",
-      "OpenAIVec.Execution.persistent_close_preserves_rows"
+      "OpenAIVec.Execution.persistent_close_preserves_rows",
+      "OpenAIVec.ResponseContracts.admits_iff",
+      "OpenAIVec.ResponseContracts.correction_replaces_reserve"
     ],
     "evidence": [
       "tests/_cache",
       "tests/core/test_response_ids.py",
-      "tests/core/test_execution_conformance.py"
+      "tests/core/test_execution_conformance.py",
+      "tests/test_responses.py"
     ]
   },
   {
     "title": "Transport retries, embedding requests, and embedding columns",
-    "contract": "SDK retries and explicit transport retries have one owner per request. An explicit policy caps waits and transport attempts, and validation corrections have a separate bound. Embedding request packing preserves order and honors provider limits. The Polars and DuckDB output column model reconstructs nullable, variable-width vectors from a flat value buffer, row offsets, and row validity.",
+    "contract": "SDK retries and explicit transport retries have one owner per request. An explicit policy caps waits and transport attempts, and validation corrections have a separate bound. Embedding request packing preserves order and honors provider limits. The Polars and DuckDB output column model reconstructs nullable, variable-width vectors from a flat value buffer, row offsets, and row validity. Editing a direct embedding result does not affect other positions or subsequent cache hits.",
     "sources": [
       "docs/api/retries.md",
       "docs/api/embeddings.md"
@@ -51,7 +54,9 @@
       "OpenAIVec.Execution.embedding_requests_respect_limits",
       "OpenAIVec.Execution.invalid_embedding_input_rejects_plan",
       "OpenAIVec.Integrations.EmbeddingColumns.read_packFrom",
-      "OpenAIVec.Integrations.EmbeddingColumns.row_ends_in_buffer"
+      "OpenAIVec.Integrations.EmbeddingColumns.row_ends_in_buffer",
+      "OpenAIVec.NumericResults.Embeddings.edit_preserves_other_result",
+      "OpenAIVec.NumericResults.Embeddings.read_after_edit_is_cache_hit"
     ],
     "evidence": [
       "tests/core/test_transport_retry.py",
@@ -92,7 +97,7 @@
   },
   {
     "title": "Pandas row alignment and intelligent fill",
-    "contract": "Row-oriented outputs keep labels, count, and alignment. Filling leaves present values intact, including when labels repeat, and leaves missing rows unresolved when there is no prediction. Example budgets and held-out rows constrain the evaluation workflow.",
+    "contract": "Row-oriented outputs keep labels, count, and alignment. Filling leaves present values intact, including when labels repeat, and leaves missing rows unresolved when there is no prediction. Example budgets and held-out rows constrain the evaluation workflow. Parse cache entries and in-flight reservations are isolated by parse scope, and restoration preserves result positions. Cosine similarity requires rectangular inputs with a common dimension, and zero norms yield no score.",
     "sources": [
       "docs/api/pandas_ext.md",
       "docs/examples/pandas.ipynb",
@@ -108,11 +113,21 @@
       "OpenAIVec.Integrations.Pandas.fill_no_predictions",
       "OpenAIVec.Integrations.Pandas.fill_skips_known_row_with_duplicate_label",
       "OpenAIVec.Integrations.Pandas.selected_examples_fit_all_budgets",
-      "OpenAIVec.Workflow.holdout_is_excluded"
+      "OpenAIVec.Workflow.holdout_is_excluded",
+      "OpenAIVec.ResponseContracts.work_membership",
+      "OpenAIVec.ResponseContracts.result_at_position",
+      "OpenAIVec.ResponseContracts.writing_isolated",
+      "OpenAIVec.NumericResults.Cosine.compatible_iff_rectangular",
+      "OpenAIVec.NumericResults.Cosine.evaluate_preserves_count",
+      "OpenAIVec.NumericResults.Cosine.zero_vector_has_no_score"
     ],
     "evidence": [
       "tests/pandas_ext",
-      "tests/core/test_integrations_conformance.py"
+      "tests/pandas_ext/test_arrow.py",
+      "tests/pandas_ext/test_dataframe_sync.py",
+      "tests/pandas_ext/test_parse_cache.py",
+      "tests/core/test_integrations_conformance.py",
+      "tests/test_spark.py"
     ]
   },
   {
@@ -173,7 +188,7 @@
   },
   {
     "title": "Spark partition isolation",
-    "contract": "Each partition invocation has its own cache and concurrency bound. Structured results retain the declared Arrow columns when every result is missing. Captured client ownership governs cleanup.",
+    "contract": "Each partition invocation has its own cache and concurrency bound. Structured results retain the declared Arrow columns when every result is missing. Captured client ownership governs cleanup. Structured numeric fields use signed 64-bit integers and doubles, including within arrays and nested structs. Out-of-range integers are rejected and missing values stay null.",
     "sources": [
       "docs/api/spark_ext.md",
       "docs/examples/spark.ipynb"
@@ -185,17 +200,22 @@
       "OpenAIVec.Integrations.Spark.absent_structured_response_has_null_fields",
       "OpenAIVec.Integrations.Spark.closes_only_resolved_partition_client",
       "OpenAIVec.Integrations.optional_spellings_map_identically",
-      "OpenAIVec.Integrations.Spark.packed_chunks_are_token_bounded"
+      "OpenAIVec.Integrations.Spark.packed_chunks_are_token_bounded",
+      "OpenAIVec.NumericResults.Spark.long_value_exact",
+      "OpenAIVec.NumericResults.Spark.long_value_rejects_outside",
+      "OpenAIVec.NumericResults.Spark.missing_long_stays_null",
+      "OpenAIVec.NumericResults.Spark.numeric_types_under_optional_and_array"
     ],
     "evidence": [
       "tests/core/test_spark_concurrency_scope.py",
+      "tests/core/test_spark_schema.py",
       "tests/test_spark.py",
       "tests/test_util.py"
     ]
   },
   {
     "title": "Schema inference and structured extraction",
-    "contract": "Inference has bounded attempts and validation feedback. Generated fields follow identifier, bound, and option rules. Required fields remain present in accepted models even when they can hold NULL, and unknown fields are rejected.",
+    "contract": "Inference has bounded attempts and validation feedback. Generated fields follow identifier, bound, and option rules. Required fields remain present in accepted models even when they can hold NULL, and unknown fields are rejected. An inferred-model cache record is restored only if its version is supported, its schema matches the reconstructed schema, and its stored value validates.",
     "sources": [
       "docs/api/schema.md",
       "docs/examples/prepared_task.ipynb",
@@ -211,10 +231,12 @@
       "OpenAIVec.SchemaTasks.bounded_feedback",
       "OpenAIVec.SchemaTasks.attempt_budget",
       "OpenAIVec.SchemaTasks.required_nullable_present",
-      "OpenAIVec.SchemaTasks.unknown_key_rejected"
+      "OpenAIVec.SchemaTasks.unknown_key_rejected",
+      "OpenAIVec.ResponseContracts.restore_iff"
     ],
     "evidence": [
       "tests/_schema",
+      "tests/_cache/test_inferred_values.py",
       "tests/core/test_schema_routing.py",
       "tests/test_task_catalog.py"
     ]

@@ -217,21 +217,32 @@ class _SyncFrameOperations(_FrameOperations):
         retry_policy: RetryPolicy | None = None,
         **api_kwargs: Any,
     ) -> pl.DataFrame:
-        """Append text or structured responses for one column.
+        """Append text or structured responses for one text column.
+
+        Null inputs and ``None`` results from the Responses core produce null
+        outputs. Zero rows or all-null inputs still produce a typed output
+        column without resolving a client.
 
         Args:
             column (str): Literal name of a String or Null input column.
             instructions (str): System instructions for the Responses API.
             output (str): Name of the new column; it must not exist.
             response_format (type[str] | type[BaseModel]): Text or a supported Pydantic response model.
-            batch_size (int | None): Cache batch size; None enables auto-tuning.
+            batch_size (int | None): Cache batch size. None auto-tunes; a positive integer
+                fixes the size and a nonpositive integer selects all remaining inputs.
             show_progress (bool): Show progress in notebook environments.
-            max_validation_retries (int): Additional validation correction attempts.
-            retry_policy (RetryPolicy | None): Transport limits; None preserves SDK retries.
-            **api_kwargs: Additional SDK options, subject to the core's protected fields.
+            max_validation_retries (int): Additional validation corrections; 0 disables them.
+            retry_policy (RetryPolicy | None): Transport retry policy; None preserves SDK retries.
+            **api_kwargs (Any): Additional Responses SDK options, subject to the core's protected fields.
 
         Returns:
-            pl.DataFrame: The materialized frame with a String or Struct output column.
+            pl.DataFrame: A new frame in the original row order, with an appended
+                String column for ``str`` or Struct column for a response model.
+
+        Raises:
+            TypeError: If argument types, the input dtype, or the response format are unsupported.
+            ValueError: If the input column is missing, the output exists, or the
+                validation retry count is negative.
         """
         options = _validate_options(column, output, batch_size, show_progress, retry_policy, api_kwargs, responses=True)
         dtype = _validate_response_args(instructions, response_format, max_validation_retries)
@@ -270,18 +281,28 @@ class _SyncFrameOperations(_FrameOperations):
     ) -> pl.DataFrame:
         """Append responses using a prepared task's instructions and format.
 
+        Null inputs and ``None`` results from the Responses core produce null
+        outputs. No inference client is resolved for zero rows or all-null inputs.
+
         Args:
             column (str): Literal name of a String or Null input column.
             task (PreparedTask): Instructions and response format for this operation.
             output (str): Name of the new column; it must not exist.
-            batch_size (int | None): Cache batch size; None enables auto-tuning.
+            batch_size (int | None): Cache batch size. None auto-tunes; a positive integer
+                fixes the size and a nonpositive integer selects all remaining inputs.
             show_progress (bool): Show progress in notebook environments.
-            max_validation_retries (int): Additional validation correction attempts.
-            retry_policy (RetryPolicy | None): Transport limits; None preserves SDK retries.
-            **api_kwargs: Additional SDK options, subject to the core's protected fields.
+            max_validation_retries (int): Additional validation corrections; 0 disables them.
+            retry_policy (RetryPolicy | None): Transport retry policy; None preserves SDK retries.
+            **api_kwargs (Any): Additional Responses SDK options, subject to the core's protected fields.
 
         Returns:
-            pl.DataFrame: The materialized frame with a String or Struct output column.
+            pl.DataFrame: A new frame in the original row order, with an appended
+                String or Struct column determined by the task's response format.
+
+        Raises:
+            TypeError: If argument types, the input dtype, or the task's response format are unsupported.
+            ValueError: If the input column is missing, the output exists, or the
+                validation retry count is negative.
         """
         instructions, response_format = _task_args(task)
         return self._responses(
@@ -307,19 +328,30 @@ class _SyncFrameOperations(_FrameOperations):
         retry_policy: RetryPolicy | None = None,
         **api_kwargs: Any,
     ) -> pl.DataFrame:
-        """Append float32 embeddings for one column.
+        """Append float32 embeddings for one text column.
+
+        Null inputs produce null outputs. Zero rows or all-null inputs still
+        produce a typed output column without resolving a client. The
+        embedding core rejects empty strings instead of treating them as nulls.
 
         Args:
             column (str): Literal name of a String or Null input column.
             output (str): Name of the new column; it must not exist.
-            batch_size (int | None): Cache batch size; None enables auto-tuning.
+            batch_size (int | None): Cache batch size. None auto-tunes; a positive integer
+                fixes the size and a nonpositive integer selects all remaining inputs.
             show_progress (bool): Show progress in notebook environments.
             limits (EmbeddingLimits | None): Provider item and token limits; None uses core defaults.
-            retry_policy (RetryPolicy | None): Transport limits; None preserves SDK retries.
-            **api_kwargs: Additional SDK options, subject to the core's protected fields.
+            retry_policy (RetryPolicy | None): Transport retry policy; None preserves SDK retries.
+            **api_kwargs (Any): Additional Embeddings SDK options, such as ``dimensions``.
 
         Returns:
-            pl.DataFrame: The materialized frame with a List(Float32) output column.
+            pl.DataFrame: A new frame in the original row order, with an appended
+                List(Float32) column regardless of embedding dimension.
+
+        Raises:
+            TypeError: If argument types or the input dtype are unsupported.
+            ValueError: If the input column is missing, the output exists, or
+                an input is empty or exceeds its effective token limit.
         """
         options = _validate_options(
             column, output, batch_size, show_progress, retry_policy, api_kwargs, responses=False
@@ -375,10 +407,33 @@ class _AsyncFrameOperations(_FrameOperations):
         retry_policy: RetryPolicy | None = None,
         **api_kwargs: Any,
     ) -> pl.DataFrame:
-        """Append text or structured responses using concurrent async batches.
+        """Append text or structured responses using the configured async client.
 
-        Parameters match the synchronous method, with ``max_concurrency``
-        limiting simultaneous requests within this operation.
+        Await the new frame. Null inputs and ``None`` results from the Responses
+        core produce null outputs. No inference client is resolved for zero
+        rows or all-null inputs.
+
+        Args:
+            column (str): Literal name of a String or Null input column.
+            instructions (str): System instructions for the Responses API.
+            output (str): Name of the new column; it must not exist.
+            response_format (type[str] | type[BaseModel]): Text or a supported Pydantic response model.
+            batch_size (int | None): Cache batch size. None auto-tunes; a positive integer
+                fixes the size and a nonpositive integer selects all remaining inputs.
+            max_concurrency (int): Positive cap on concurrent batch workers for this call, not a rate limit.
+            show_progress (bool): Show progress in notebook environments.
+            max_validation_retries (int): Additional validation corrections; 0 disables them.
+            retry_policy (RetryPolicy | None): Transport retry policy; None preserves SDK retries.
+            **api_kwargs (Any): Additional Responses SDK options, subject to the core's protected fields.
+
+        Returns:
+            pl.DataFrame: A new frame in the original row order, with an appended
+                String column for ``str`` or Struct column for a response model.
+
+        Raises:
+            TypeError: If argument types, the input dtype, or the response format are unsupported.
+            ValueError: If the input column is missing, the output exists, the validation
+                retry count is negative, or concurrency is less than 1.
         """
         _validate_concurrency(max_concurrency)
         options = _validate_options(column, output, batch_size, show_progress, retry_policy, api_kwargs, responses=True)
@@ -420,7 +475,33 @@ class _AsyncFrameOperations(_FrameOperations):
         retry_policy: RetryPolicy | None = None,
         **api_kwargs: Any,
     ) -> pl.DataFrame:
-        """Append responses for a prepared task using concurrent async batches."""
+        """Append responses for a prepared task using the configured async client.
+
+        Await the new frame. Null inputs and ``None`` results from the Responses
+        core produce null outputs. No inference client is resolved for zero
+        rows or all-null inputs.
+
+        Args:
+            column (str): Literal name of a String or Null input column.
+            task (PreparedTask): Instructions and response format for this operation.
+            output (str): Name of the new column; it must not exist.
+            batch_size (int | None): Cache batch size. None auto-tunes; a positive integer
+                fixes the size and a nonpositive integer selects all remaining inputs.
+            max_concurrency (int): Positive cap on concurrent batch workers for this call, not a rate limit.
+            show_progress (bool): Show progress in notebook environments.
+            max_validation_retries (int): Additional validation corrections; 0 disables them.
+            retry_policy (RetryPolicy | None): Transport retry policy; None preserves SDK retries.
+            **api_kwargs (Any): Additional Responses SDK options, subject to the core's protected fields.
+
+        Returns:
+            pl.DataFrame: A new frame in the original row order, with an appended
+                String or Struct column determined by the task's response format.
+
+        Raises:
+            TypeError: If argument types, the input dtype, or the task's response format are unsupported.
+            ValueError: If the input column is missing, the output exists, the validation
+                retry count is negative, or concurrency is less than 1.
+        """
         instructions, response_format = _task_args(task)
         return await self._responses(
             column,
@@ -447,7 +528,33 @@ class _AsyncFrameOperations(_FrameOperations):
         retry_policy: RetryPolicy | None = None,
         **api_kwargs: Any,
     ) -> pl.DataFrame:
-        """Append float32 embeddings using concurrent async batches."""
+        """Append float32 embeddings using the configured async client.
+
+        Await the new frame. Null inputs produce null outputs. Zero rows or
+        all-null inputs still produce a typed output column without resolving a
+        client. The embedding core rejects empty strings instead of treating
+        them as nulls.
+
+        Args:
+            column (str): Literal name of a String or Null input column.
+            output (str): Name of the new column; it must not exist.
+            batch_size (int | None): Cache batch size. None auto-tunes; a positive integer
+                fixes the size and a nonpositive integer selects all remaining inputs.
+            max_concurrency (int): Positive cap on concurrent batch workers for this call, not a rate limit.
+            show_progress (bool): Show progress in notebook environments.
+            limits (EmbeddingLimits | None): Provider item and token limits; None uses core defaults.
+            retry_policy (RetryPolicy | None): Transport retry policy; None preserves SDK retries.
+            **api_kwargs (Any): Additional Embeddings SDK options, such as ``dimensions``.
+
+        Returns:
+            pl.DataFrame: A new frame in the original row order, with an appended
+                List(Float32) column regardless of embedding dimension.
+
+        Raises:
+            TypeError: If argument types or the input dtype are unsupported.
+            ValueError: If the input column is missing, the output exists, an input is
+                empty or exceeds its effective token limit, or concurrency is less than 1.
+        """
         _validate_concurrency(max_concurrency)
         options = _validate_options(
             column, output, batch_size, show_progress, retry_policy, api_kwargs, responses=False
@@ -480,6 +587,12 @@ class _AsyncFrameOperations(_FrameOperations):
 
 @dataclass(frozen=True)
 class _DataFrameAI(_SyncFrameOperations):
+    """Run synchronous inference on an eager ``pl.DataFrame`` via ``frame.ai``.
+
+    Import ``openaivec.polars_ext`` to register the namespace. Each method
+    appends one column to a new frame without changing the input frame.
+    """
+
     responses = _SyncFrameOperations._responses
     task = _SyncFrameOperations._task
     embeddings = _SyncFrameOperations._embeddings
@@ -487,6 +600,13 @@ class _DataFrameAI(_SyncFrameOperations):
 
 @dataclass(frozen=True)
 class _LazyFrameAI(_SyncFrameOperations):
+    """Collect a ``pl.LazyFrame`` and run synchronous inference via ``plan.ai``.
+
+    Filter and select columns before calling a ``collect_*`` method. It checks
+    local arguments, collects the plan once, then appends one column to the
+    materialized ``pl.DataFrame``. Inference is not part of the lazy plan.
+    """
+
     collect_responses = _SyncFrameOperations._responses
     collect_task = _SyncFrameOperations._task
     collect_embeddings = _SyncFrameOperations._embeddings
@@ -494,6 +614,13 @@ class _LazyFrameAI(_SyncFrameOperations):
 
 @dataclass(frozen=True)
 class _DataFrameAIO(_AsyncFrameOperations):
+    """Run asynchronous inference on an eager ``pl.DataFrame`` via ``frame.aio``.
+
+    Await each method to get a new frame with one appended column. Frame
+    preparation and output construction run in a worker thread; inference
+    uses the configured async client on the event loop.
+    """
+
     responses = _AsyncFrameOperations._responses
     task = _AsyncFrameOperations._task
     embeddings = _AsyncFrameOperations._embeddings
@@ -501,6 +628,14 @@ class _DataFrameAIO(_AsyncFrameOperations):
 
 @dataclass(frozen=True)
 class _LazyFrameAIO(_AsyncFrameOperations):
+    """Collect a ``pl.LazyFrame`` and run asynchronous inference via ``plan.aio``.
+
+    Filter and select columns before awaiting a ``collect_*`` method. It checks
+    local arguments, collects the plan once in a worker thread, then awaits
+    inference and returns a materialized ``pl.DataFrame`` with one appended
+    column. Inference is not part of the lazy plan.
+    """
+
     collect_responses = _AsyncFrameOperations._responses
     collect_task = _AsyncFrameOperations._task
     collect_embeddings = _AsyncFrameOperations._embeddings

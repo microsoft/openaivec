@@ -5,7 +5,7 @@ import re
 import sys
 from enum import Enum
 from types import GenericAlias
-from typing import Any, Literal, cast
+from typing import Any, ClassVar, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, create_model, field_validator
 
@@ -116,6 +116,11 @@ class ObjectSpec(BaseModel):
             "preserved in the generated model."
         )
     )
+
+
+class _InferredModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    _object_spec_json: ClassVar[str]
 
 
 def _enum_values(enum_spec: EnumSpec) -> list[str]:
@@ -431,4 +436,6 @@ def _build_model(model_spec: ObjectSpec) -> type[BaseModel]:
             annotation, metadata = output_fields[field.name]
             output_fields[field.name] = (annotation | None, metadata)
 
-    return create_model(model_spec.name, __config__=ConfigDict(extra="forbid"), **cast(Any, output_fields))
+    model = create_model(model_spec.name, __base__=_InferredModel, **cast(Any, output_fields))
+    model._object_spec_json = model_spec.model_dump_json()
+    return model
