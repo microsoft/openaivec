@@ -255,6 +255,15 @@ class _IsolatedReview(BaseModel):
     tags: list[str]
     detail: _NestedDetail
     _scratch: list[str] = PrivateAttr(default_factory=list)
+    _items: list[str] = PrivateAttr()
+
+    def model_post_init(self, context: object) -> None:
+        self._scratch.append(self.summary)
+        self._items = self.detail.items
+
+    @property
+    def scratch(self) -> list[str]:
+        return self._scratch
 
 
 def _nested_schema(prompt: str) -> SchemaInferenceOutput:
@@ -330,8 +339,7 @@ async def test_parse_cache_isolates_mutable_models(monkeypatch, tmp_path, asynch
         first.iloc[0].detail.items.append("changed-item")
         assert first.iloc[2].model_dump() == expected
         if not inferred:
-            first.iloc[0]._scratch.append("changed")
-            assert first.iloc[2]._scratch == []
+            first.iloc[0].scratch.append("changed")
 
         mixed = await _parse(asynchronous, pd.Series(["x", "y", "x"]), instructions, cache, model)
         assert calls == [["none"], ["x"], ["y"]]
@@ -348,7 +356,12 @@ async def test_parse_cache_isolates_mutable_models(monkeypatch, tmp_path, asynch
         assert hit.iloc[0] is not hit.iloc[1]
         assert hit.iloc[0].detail is not hit.iloc[1].detail
         if not inferred:
-            assert hit.iloc[0]._scratch == []
+            assert [row.scratch for row in (first.iloc[0], first.iloc[2], hit.iloc[0])] == [
+                ["OK", "changed"],
+                ["OK"],
+                ["OK"],
+            ]
+            assert all(row._items is row.detail.items for row in (first.iloc[0], first.iloc[2], hit.iloc[0]))
     finally:
         if backend is not None:
             backend.close()
@@ -418,6 +431,7 @@ class _RoundTripEdgeModel(BaseModel):
 
 class _LockedRoot(RootModel[list[_LockedDetail]]):
     _guard: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+    _private_detail: _LockedDetail = PrivateAttr()
 
 
 def test_copy_parse_value_preserves_aliases_serializers_validators_fields_set_and_root():
@@ -430,15 +444,43 @@ def test_copy_parse_value_preserves_aliases_serializers_validators_fields_set_an
     assert copied.model_fields_set == item.model_fields_set == {"label", "count", "nested"}
 
     root = _LockedRoot([_LockedDetail(note="n", items=["a"])])
+    root._private_detail = _LockedDetail(note="private", items=["b"])
+    root._private_detail.items = root.root[0].items
     root_copy = _copy_parse_value(root)
     assert root_copy is not root and root_copy._guard is not root._guard
     assert root_copy.root[0] is not root.root[0] and root_copy.root[0]._guard is not root.root[0]._guard
+    assert root_copy._private_detail._guard is not root._private_detail._guard
+    assert root_copy._private_detail.items is root_copy.root[0].items
     root_copy.root[0].items.append("b")
     assert root.root[0].items == ["a"]
 
 
+@pytest.mark.parametrize("location", ["field", "private", "held"])
+def test_copy_parse_value_does_not_discard_uncopyable_state(location):
+    from openaivec._schema.cache import _copy_parse_value
+
+    class Item(BaseModel):
+        state: object = None
+        _guard: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+        _notes: dict[str, object] = PrivateAttr(default_factory=dict)
+
+    guard = threading.Lock()
+    item = Item(state=guard if location == "field" else None)
+    if location == "field":
+        item._guard = guard
+    if location == "private":
+        item._notes = {"items": ["retain"], "lock": guard}
+    if location == "held":
+        with item._guard, pytest.raises(TypeError, match="held private lock"):
+            _copy_parse_value(item)
+    else:
+        with pytest.raises(TypeError, match="cannot pickle"):
+            _copy_parse_value(item)
+
+
 class _ValidatedDetail(_LockedDetail):
     _notes: list[str] = PrivateAttr(default=["fresh"])
+    _links: dict[str, object] = PrivateAttr()
 
     @field_validator("note")
     @classmethod
@@ -447,6 +489,12 @@ class _ValidatedDetail(_LockedDetail):
 
     def model_post_init(self, context: object) -> None:
         self.items.append("initialized")
+        self._notes.append(self.note)
+        self._links = {"items": self.items, "guard": self._guard}
+
+    @property
+    def notes(self) -> list[str]:
+        return self._notes
 
 
 class _ValidatedItem(BaseModel):
@@ -460,7 +508,7 @@ class _ExcludedItem(_ValidatedItem):
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("excluded", [False, True])
-async def test_parse_cache_preserves_validated_fields_with_private_defaults(monkeypatch, asynchronous, excluded):
+async def test_parse_cache_preserves_validated_fields_and_private_state(monkeypatch, asynchronous, excluded):
     model = _ExcludedItem if excluded else _ValidatedItem
     payload = {"payload": [{"note": "n1", "items": ["i1"]}]}
     if excluded:
@@ -481,14 +529,20 @@ async def test_parse_cache_preserves_validated_fields_with_private_defaults(monk
     hit = await _parse(asynchronous, pd.Series(["x"]), "Summarize", cache, model)
 
     assert calls == [["x"]]
+    assert [row.details[0].notes for row in (first.iloc[0], first.iloc[1], hit.iloc[0])] == [
+        ["fresh", "n1!", "changed"],
+        ["fresh", "n1!"],
+        ["fresh", "n1!"],
+    ]
     fields_set = {"details", "required"} if excluded else {"details"}
-    for row in [first.iloc[1], hit.iloc[0]]:
+    for row in (first.iloc[1], hit.iloc[0]):
         assert type(row) is model
         detail = row.details[0]
         assert type(detail) is _ValidatedDetail
         assert detail.note == "n1!"
         assert detail.items == ["i1", "initialized"]
-        assert detail._notes == ["fresh"]
+        assert detail._links["items"] is detail.items
+        assert detail._links["guard"] is detail._guard
         assert detail._guard is not first.iloc[0].details[0]._guard
         assert row.model_fields_set == fields_set
         assert row.optional == "default"

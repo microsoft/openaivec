@@ -1,5 +1,6 @@
 import json
 import pickle
+from _thread import LockType
 from collections import deque
 from collections.abc import Iterator
 from copy import deepcopy
@@ -10,7 +11,6 @@ from uuid import uuid4
 from weakref import WeakKeyDictionary
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
-from pydantic._internal._model_construction import init_private_attributes
 
 from openaivec._schema.spec import ObjectSpec, _build_model, _InferredModel
 
@@ -116,6 +116,7 @@ def _parse_models(value: object, seen: set[int]) -> Iterator[tuple[BaseModel, di
         for item in fields.values():
             yield from _parse_models(item, seen)
         yield from _parse_models(getattr(value, "__pydantic_extra__", None), seen)
+        yield from _parse_models(getattr(value, "__pydantic_private__", None), seen)
         yield value, fields
     elif isinstance(value, dict):
         for key, item in value.items():
@@ -145,9 +146,19 @@ def _copy_parse_model(value: BaseModel) -> BaseModel:
     for model, clone in models:
         object.__setattr__(clone, "__dict__", deepcopy(clone.__dict__, memo))
         object.__setattr__(clone, "__pydantic_extra__", deepcopy(getattr(model, "__pydantic_extra__", None), memo))
+    # Replace private locks only after copying fields, so a lock in field data still fails.
+    for model, _ in models:
+        private = getattr(model, "__pydantic_private__", None)
+        if not private:
+            continue
+        for name, attr in type(model).__private_attributes__.items():
+            lock = private.get(name)
+            if attr.default_factory is Lock and isinstance(lock, LockType) and id(lock) not in memo:
+                if lock.locked():
+                    raise TypeError(f"Cannot copy held private lock {type(model).__qualname__}.{name}")
+                memo[id(lock)] = Lock()
     for model, clone in models:
-        if type(model).__private_attributes__:
-            init_private_attributes(clone, None)
+        object.__setattr__(clone, "__pydantic_private__", deepcopy(getattr(model, "__pydantic_private__", None), memo))
     return models[-1][1]
 
 
