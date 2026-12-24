@@ -1,10 +1,12 @@
-"""Register synchronous ``.ai`` operations on Polars DataFrame and LazyFrame."""
+"""Register ``.ai`` and ``.aio`` operations on Polars DataFrame and LazyFrame."""
 
-from collections.abc import Callable
+from asyncio import to_thread
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from inspect import getattr_static
 from types import UnionType
 from typing import Annotated, Any, Literal, TypeVar, Union, get_args, get_origin
+from warnings import warn
 
 import numpy as np
 import polars as pl
@@ -12,19 +14,20 @@ from numpy.typing import NDArray
 from polars.datatypes import DataTypeClass
 from pydantic import BaseModel
 
-from openaivec._cache import BatchCache
+from openaivec._cache import AsyncBatchCache, BatchCache
 from openaivec._cache.proxy import DEFAULT_MANAGED_CACHE_SIZE
-from openaivec._embeddings import BatchEmbeddings, EmbeddingLimits
+from openaivec._embeddings import AsyncBatchEmbeddings, BatchEmbeddings, EmbeddingLimits
 from openaivec._model import PreparedTask
 from openaivec._payload import _request_options
-from openaivec._provider import get_client, get_embeddings_model, get_responses_model
-from openaivec._responses import BatchResponses
+from openaivec._provider import get_async_client, get_client, get_embeddings_model, get_responses_model
+from openaivec._responses import AsyncBatchResponses, BatchResponses
 from openaivec._retry import RetryPolicy
 
 __all__ = []
 
 _Response = TypeVar("_Response", bound=str | BaseModel)
 _Result = TypeVar("_Result")
+_ResponseValue = str | BaseModel | None
 
 
 def _struct_dtype(model: type[BaseModel], parents: frozenset[type[BaseModel]]) -> pl.Struct:
@@ -115,18 +118,60 @@ def _validate_options(
     return _request_options(api_kwargs, responses=responses)
 
 
+def _validate_response_args(
+    instructions: str, response_format: type[str] | type[BaseModel], max_validation_retries: int
+) -> pl.DataType:
+    if not isinstance(instructions, str):
+        raise TypeError("instructions must be a string")
+    if not isinstance(max_validation_retries, int) or isinstance(max_validation_retries, bool):
+        raise TypeError("max_validation_retries must be an integer")
+    if max_validation_retries < 0:
+        raise ValueError("max_validation_retries must be >= 0")
+    return _response_dtype(response_format)
+
+
+def _task_args(task: PreparedTask[_Response]) -> tuple[str, type[_Response]]:
+    if not isinstance(task, PreparedTask):
+        raise TypeError("task must be a PreparedTask")
+    return task.instructions, task.response_format
+
+
+def _embedding_limits(limits: EmbeddingLimits | None) -> EmbeddingLimits:
+    if limits is None:
+        return EmbeddingLimits()
+    if not isinstance(limits, EmbeddingLimits):
+        raise TypeError("limits must be an EmbeddingLimits or None")
+    return limits
+
+
+def _validate_concurrency(max_concurrency: int) -> None:
+    if not isinstance(max_concurrency, int) or isinstance(max_concurrency, bool):
+        raise TypeError("max_concurrency must be an integer")
+    if max_concurrency < 1:
+        raise ValueError("max_concurrency must be >= 1")
+
+
+@dataclass(frozen=True)
+class _PreparedFrame:
+    frame: pl.DataFrame
+    values: list[str | None]
+    texts: list[str]
+
+    def append(
+        self, output: str, dtype: pl.DataType, results: list[_Result], convert: Callable[[_Result], object]
+    ) -> pl.DataFrame:
+        if len(results) != len(self.texts):
+            raise ValueError(f"Expected one result per non-null input ({len(self.texts)}), got {len(results)}")
+        ordered = iter(results)
+        aligned = [None if value is None else convert(next(ordered)) for value in self.values]
+        return self.frame.hstack([pl.Series(output, aligned, dtype=dtype, strict=True)])
+
+
 @dataclass(frozen=True)
 class _FrameOperations:
     _frame: pl.DataFrame | pl.LazyFrame
 
-    def _append(
-        self,
-        column: str,
-        output: str,
-        dtype: pl.DataType,
-        infer: Callable[[list[str]], list[_Result]],
-        convert: Callable[[_Result], object],
-    ) -> pl.DataFrame:
+    def _prepare(self, column: str, output: str) -> _PreparedFrame:
         frame = self._frame.collect() if isinstance(self._frame, pl.LazyFrame) else self._frame
         if column not in frame.columns:
             raise ValueError(f"Polars input column {column!r} is missing")
@@ -137,13 +182,22 @@ class _FrameOperations:
             raise TypeError(f"Polars input column {column!r} must have String or Null dtype, got {source.dtype}")
 
         values: list[str | None] = source.to_list()
-        texts = [value for value in values if value is not None]
-        results = infer(texts) if texts else []
-        if len(results) != len(texts):
-            raise ValueError(f"Expected one result per non-null input ({len(texts)}), got {len(results)}")
-        ordered = iter(results)
-        aligned = [None if value is None else convert(next(ordered)) for value in values]
-        return frame.hstack([pl.Series(output, aligned, dtype=dtype, strict=True)])
+        return _PreparedFrame(frame, values, [value for value in values if value is not None])
+
+
+@dataclass(frozen=True)
+class _SyncFrameOperations(_FrameOperations):
+    def _append(
+        self,
+        column: str,
+        output: str,
+        dtype: pl.DataType,
+        infer: Callable[[list[str]], list[_Result]],
+        convert: Callable[[_Result], object],
+    ) -> pl.DataFrame:
+        prepared = self._prepare(column, output)
+        results = infer(prepared.texts) if prepared.texts else []
+        return prepared.append(output, dtype, results, convert)
 
     def _responses(
         self,
@@ -175,16 +229,10 @@ class _FrameOperations:
             pl.DataFrame: The materialized frame with a String or Struct output column.
         """
         options = _validate_options(column, output, batch_size, show_progress, retry_policy, api_kwargs, responses=True)
-        if not isinstance(instructions, str):
-            raise TypeError("instructions must be a string")
-        if not isinstance(max_validation_retries, int) or isinstance(max_validation_retries, bool):
-            raise TypeError("max_validation_retries must be an integer")
-        if max_validation_retries < 0:
-            raise ValueError("max_validation_retries must be >= 0")
-        dtype = _response_dtype(response_format)
+        dtype = _validate_response_args(instructions, response_format, max_validation_retries)
 
-        def infer(texts: list[str]) -> list[str | BaseModel | None]:
-            cache = BatchCache[str, str | BaseModel | None](
+        def infer(texts: list[str]) -> list[_ResponseValue]:
+            cache = BatchCache[str, _ResponseValue](
                 batch_size=batch_size, show_progress=show_progress, max_cache_size=DEFAULT_MANAGED_CACHE_SIZE
             )
             try:
@@ -230,13 +278,12 @@ class _FrameOperations:
         Returns:
             pl.DataFrame: The materialized frame with a String or Struct output column.
         """
-        if not isinstance(task, PreparedTask):
-            raise TypeError("task must be a PreparedTask")
+        instructions, response_format = _task_args(task)
         return self._responses(
             column,
-            task.instructions,
+            instructions,
             output=output,
-            response_format=task.response_format,
+            response_format=response_format,
             batch_size=batch_size,
             show_progress=show_progress,
             max_validation_retries=max_validation_retries,
@@ -272,8 +319,7 @@ class _FrameOperations:
         options = _validate_options(
             column, output, batch_size, show_progress, retry_policy, api_kwargs, responses=False
         )
-        if limits is not None and not isinstance(limits, EmbeddingLimits):
-            raise TypeError("limits must be an EmbeddingLimits or None")
+        effective_limits = _embedding_limits(limits)
 
         def infer(texts: list[str]) -> list[NDArray[np.float32]]:
             cache = BatchCache[str, NDArray[np.float32]](
@@ -284,7 +330,7 @@ class _FrameOperations:
                     client=get_client(),
                     model_name=get_embeddings_model(),
                     cache=cache,
-                    limits=limits if limits is not None else EmbeddingLimits(),
+                    limits=effective_limits,
                     retry_policy=retry_policy,
                     api_kwargs=options,
                 ).create(texts)
@@ -295,23 +341,185 @@ class _FrameOperations:
 
 
 @dataclass(frozen=True)
-class _DataFrameAI(_FrameOperations):
-    responses = _FrameOperations._responses
-    task = _FrameOperations._task
-    embeddings = _FrameOperations._embeddings
+class _AsyncFrameOperations(_FrameOperations):
+    async def _append(
+        self,
+        column: str,
+        output: str,
+        dtype: pl.DataType,
+        infer: Callable[[list[str]], Awaitable[list[_Result]]],
+        convert: Callable[[_Result], object],
+    ) -> pl.DataFrame:
+        prepared = await to_thread(self._prepare, column, output)
+        results = await infer(prepared.texts) if prepared.texts else []
+        return await to_thread(prepared.append, output, dtype, results, convert)
+
+    async def _responses(
+        self,
+        column: str,
+        instructions: str,
+        *,
+        output: str,
+        response_format: type[str] | type[BaseModel] = str,
+        batch_size: int | None = None,
+        max_concurrency: int = 8,
+        show_progress: bool = True,
+        max_validation_retries: int = 3,
+        retry_policy: RetryPolicy | None = None,
+        **api_kwargs: Any,
+    ) -> pl.DataFrame:
+        """Append text or structured responses using concurrent async batches.
+
+        Parameters match the synchronous method, with ``max_concurrency``
+        limiting simultaneous requests within this operation.
+        """
+        _validate_concurrency(max_concurrency)
+        options = _validate_options(column, output, batch_size, show_progress, retry_policy, api_kwargs, responses=True)
+        dtype = _validate_response_args(instructions, response_format, max_validation_retries)
+
+        async def infer(texts: list[str]) -> list[_ResponseValue]:
+            cache = AsyncBatchCache[str, _ResponseValue](
+                batch_size=batch_size,
+                max_concurrency=max_concurrency,
+                show_progress=show_progress,
+                max_cache_size=DEFAULT_MANAGED_CACHE_SIZE,
+            )
+            try:
+                return await AsyncBatchResponses(
+                    client=get_async_client(),
+                    model_name=get_responses_model(),
+                    system_message=instructions,
+                    response_format=response_format,
+                    cache=cache,
+                    max_validation_retries=max_validation_retries,
+                    retry_policy=retry_policy,
+                    api_kwargs=options,
+                ).parse(texts)
+            finally:
+                await cache.aclose()
+
+        return await self._append(column, output, dtype, infer, lambda value: _response_value(value, dtype))
+
+    async def _task(
+        self,
+        column: str,
+        task: PreparedTask[_Response],
+        *,
+        output: str,
+        batch_size: int | None = None,
+        max_concurrency: int = 8,
+        show_progress: bool = True,
+        max_validation_retries: int = 3,
+        retry_policy: RetryPolicy | None = None,
+        **api_kwargs: Any,
+    ) -> pl.DataFrame:
+        """Append responses for a prepared task using concurrent async batches."""
+        instructions, response_format = _task_args(task)
+        return await self._responses(
+            column,
+            instructions,
+            output=output,
+            response_format=response_format,
+            batch_size=batch_size,
+            max_concurrency=max_concurrency,
+            show_progress=show_progress,
+            max_validation_retries=max_validation_retries,
+            retry_policy=retry_policy,
+            **api_kwargs,
+        )
+
+    async def _embeddings(
+        self,
+        column: str,
+        *,
+        output: str,
+        batch_size: int | None = None,
+        max_concurrency: int = 8,
+        show_progress: bool = True,
+        limits: EmbeddingLimits | None = None,
+        retry_policy: RetryPolicy | None = None,
+        **api_kwargs: Any,
+    ) -> pl.DataFrame:
+        """Append float32 embeddings using concurrent async batches."""
+        _validate_concurrency(max_concurrency)
+        options = _validate_options(
+            column, output, batch_size, show_progress, retry_policy, api_kwargs, responses=False
+        )
+        effective_limits = _embedding_limits(limits)
+
+        async def infer(texts: list[str]) -> list[NDArray[np.float32]]:
+            cache = AsyncBatchCache[str, NDArray[np.float32]](
+                batch_size=batch_size,
+                max_concurrency=max_concurrency,
+                show_progress=show_progress,
+                max_cache_size=DEFAULT_MANAGED_CACHE_SIZE,
+            )
+            try:
+                return await AsyncBatchEmbeddings(
+                    client=get_async_client(),
+                    model_name=get_embeddings_model(),
+                    cache=cache,
+                    limits=effective_limits,
+                    retry_policy=retry_policy,
+                    api_kwargs=options,
+                ).create(texts)
+            finally:
+                await cache.aclose()
+
+        return await self._append(column, output, pl.List(pl.Float32), infer, lambda row: row.tolist())
 
 
 @dataclass(frozen=True)
-class _LazyFrameAI(_FrameOperations):
-    collect_responses = _FrameOperations._responses
-    collect_task = _FrameOperations._task
-    collect_embeddings = _FrameOperations._embeddings
+class _DataFrameAI(_SyncFrameOperations):
+    responses = _SyncFrameOperations._responses
+    task = _SyncFrameOperations._task
+    embeddings = _SyncFrameOperations._embeddings
+
+
+@dataclass(frozen=True)
+class _LazyFrameAI(_SyncFrameOperations):
+    collect_responses = _SyncFrameOperations._responses
+    collect_task = _SyncFrameOperations._task
+    collect_embeddings = _SyncFrameOperations._embeddings
+
+
+@dataclass(frozen=True)
+class _DataFrameAIO(_AsyncFrameOperations):
+    responses = _AsyncFrameOperations._responses
+    task = _AsyncFrameOperations._task
+    embeddings = _AsyncFrameOperations._embeddings
+
+
+@dataclass(frozen=True)
+class _LazyFrameAIO(_AsyncFrameOperations):
+    collect_responses = _AsyncFrameOperations._responses
+    collect_task = _AsyncFrameOperations._task
+    collect_embeddings = _AsyncFrameOperations._embeddings
 
 
 _missing = object()
-for _frame_type in (pl.DataFrame, pl.LazyFrame):
-    if getattr_static(_frame_type, "ai", _missing) is not _missing:
-        raise RuntimeError(f"Cannot register openaivec: Polars {_frame_type.__name__}.ai is already in use")
+
+
+def _namespace_in_use(name: str) -> str | None:
+    for frame_type in (pl.DataFrame, pl.LazyFrame):
+        if getattr_static(frame_type, name, _missing) is not _missing:
+            return f"Polars {frame_type.__name__}.{name}"
+    return None
+
+
+if _ai_conflict := _namespace_in_use("ai"):
+    raise RuntimeError(f"Cannot register openaivec: {_ai_conflict} is already in use")
+
+_aio_conflict = _namespace_in_use("aio")
+if _aio_conflict:
+    warn(
+        f"Cannot register openaivec .aio: {_aio_conflict} is already in use; registering only .ai",
+        RuntimeWarning,
+        stacklevel=2,
+    )
 
 pl.api.register_dataframe_namespace("ai")(_DataFrameAI)
 pl.api.register_lazyframe_namespace("ai")(_LazyFrameAI)
+if _aio_conflict is None:
+    pl.api.register_dataframe_namespace("aio")(_DataFrameAIO)
+    pl.api.register_lazyframe_namespace("aio")(_LazyFrameAIO)

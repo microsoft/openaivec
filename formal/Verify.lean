@@ -334,7 +334,39 @@ private def checkPolars : CommandElabM (Array Name) := do
       (← `(∀ dataFrameTaken lazyFrameTaken : Bool, (dataFrameTaken || lazyFrameTaken) = true →
         register dataFrameTaken lazyFrameTaken = ((dataFrameTaken, lazyFrameTaken), some .namespaceTaken))),
     ← pin `OpenAIVec.Polars.free_namespaces_install_together
-      (← `(register false false = ((true, true), none)))
+      (← `(register false false = ((true, true), none))),
+    ← pin `OpenAIVec.Polars.sync_conflict_aborts_registration
+      (← `(∀ (ai aio : Bool × Bool), (ai.1 || ai.2) = true →
+        registerAccessors ai aio = ⟨ai, aio, some .namespaceTaken, none⟩)),
+    ← pin `OpenAIVec.Polars.async_conflict_keeps_sync_registration
+      (← `(∀ (aio : Bool × Bool), (aio.1 || aio.2) = true →
+        registerAccessors (false, false) aio = ⟨(true, true), aio, none, some .namespaceTaken⟩)),
+    ← pin `OpenAIVec.Polars.Async.reachable_bound
+      (← `(∀ (limit : Nat) (rows : List Row) (events : List Async.Event),
+        (Async.run limit rows events).running.length ≤ limit)),
+    ← pin `OpenAIVec.Polars.Async.full_does_not_admit
+      (← `(∀ (limit : Nat) (s : Async.Dispatch), limit ≤ s.running.length →
+        Async.step limit s .admit = s)),
+    ← pin `OpenAIVec.Polars.Async.issued_prefix_matches_deduplication
+      (← `(∀ (limit : Nat) (rows : List Row) (events : List Async.Event),
+        (Async.run limit rows events).sent ++ (Async.run limit rows events).queued =
+          (singletonBatches [] (present rows)).flatten)),
+    ← pin `OpenAIVec.Polars.Async.stopped_never_sends
+      (← `(∀ (limit : Nat) (s : Async.Dispatch) (events : List Async.Event) (error : Failure),
+        s.stopped = some error → (events.foldl (Async.step limit) s).sent = s.sent ∧
+          (events.foldl (Async.step limit) s).stopped = some error)),
+    ← pin `OpenAIVec.Polars.Async.publish_waits_for_drain
+      (← `(∀ (request : Request) (frame : Frame) (s : Async.Dispatch), s.running ≠ [] →
+        Async.publish request frame s = none)),
+    ← pin `OpenAIVec.Polars.Async.drained_failure_never_publishes
+      (← `(∀ (request : Request) (frame : Frame) (s : Async.Dispatch) (error : Failure),
+        s.stopped = some error → s.running = [] → Async.publish request frame s = some (.error error))),
+    ← pin `OpenAIVec.Polars.Async.publish_uses_row_keys
+      (← `(∀ (request : Request) (frame : Frame) (s : Async.Dispatch) (lookup : String → Option Json),
+        s.running = [] → s.queued = [] → s.stopped = none →
+        (∀ key ∈ present frame.rows, List.lookup key s.completed = some (lookup key)) →
+        Async.publish request frame s =
+          some (.ok ⟨frame.columns ++ [request.output], frame.rows.map fun row => (row, row.2.bind lookup)⟩)))
   ]
 
 -- Audit every model module and export verified theorem names for the documentation.

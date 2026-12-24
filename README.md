@@ -456,9 +456,10 @@ for the pandas feature mapping and examples.
 ## Using with Polars
 
 Install `openaivec[polars]`, then use `from openaivec import polars_ext` to
-enable `.ai` on `DataFrame` and `LazyFrame`. Use `.ai.responses()`, `.ai.task()`,
-or `.ai.embeddings()` to append an output column. On a lazy frame, filter and
-project before calling the corresponding `.ai.collect_*()` method.
+enable `.ai` and `.aio` on `DataFrame` and `LazyFrame`. Use `.ai.responses()`,
+`.ai.task()`, or `.ai.embeddings()` to append an output column, or `await` the same
+method on `.aio` for asynchronous batching with `max_concurrency`. On a lazy
+frame, filter and project before calling the corresponding `collect_*()` method.
 See the [Polars API guide](https://microsoft.github.io/openaivec/api/polars_ext/).
 
 ## Agent skill for batch data processing

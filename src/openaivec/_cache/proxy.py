@@ -793,6 +793,18 @@ class AsyncBatchCache(BatchCacheBase[S, T], Generic[S, T]):
         owned_keys = list(owned)
         progress_bar = self._create_progress_bar(len(owned))
         batch_queue: asyncio.Queue[dict[S, asyncio.Event] | None] = asyncio.Queue(maxsize=self.max_concurrency)
+        tasks: list[asyncio.Task[None]] = []
+        stopping = False
+
+        def stop_workers() -> None:
+            nonlocal stopping
+            if stopping:
+                return
+            stopping = True
+            caller = asyncio.current_task()
+            for task in tasks:
+                if task is not caller and not task.done() and not task.cancelling():
+                    task.cancel()
 
         async def producer() -> None:
             index = 0
@@ -806,26 +818,35 @@ class AsyncBatchCache(BatchCacheBase[S, T], Generic[S, T]):
                 await batch_queue.put(None)
 
         async def consumer() -> None:
-            while True:
-                batch = await batch_queue.get()
-                try:
-                    if batch is None:
-                        break
-                    await self.__process_single_batch(batch, map_func, progress_bar)
-                finally:
-                    batch_queue.task_done()
+            try:
+                while not stopping:
+                    batch = await batch_queue.get()
+                    try:
+                        if batch is None:
+                            break
+                        await self.__process_single_batch(batch, map_func, progress_bar)
+                    finally:
+                        batch_queue.task_done()
+            except (Exception, asyncio.CancelledError):
+                # Stop peers before a ready consumer can start another queued batch.
+                stop_workers()
+                raise
 
-        tasks = [asyncio.create_task(producer())]
+        tasks.append(asyncio.create_task(producer()))
         tasks.extend(asyncio.create_task(consumer()) for _ in range(self.max_concurrency))
         try:
-            await asyncio.gather(*tasks)
+            await asyncio.shield(asyncio.gather(*tasks))
         except BaseException as primary:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
+            stop_workers()
             # A cancelled sibling may fail to release a remote resource. Surface
             # that failure alongside the original error after draining workers.
-            outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+            drain = asyncio.gather(*tasks, return_exceptions=True)
+            while True:
+                try:
+                    outcomes = await asyncio.shield(drain)
+                    break
+                except asyncio.CancelledError:
+                    continue
             cleanup = [e for e in outcomes if isinstance(e, Exception) and e is not primary and _is_cleanup_failure(e)]
             if cleanup:
                 if isinstance(primary, asyncio.CancelledError):

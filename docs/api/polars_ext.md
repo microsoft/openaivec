@@ -3,15 +3,18 @@
 The Polars integration supports [Issue #294](https://github.com/microsoft/openaivec/issues/294):
 batching, caching, and deduplication for `DataFrame` and `LazyFrame`.
 
-## POLARS-006: Installation and namespace
+## POLARS-006: Installation and namespaces
 
 Install with `pip install "openaivec[polars]"` or `uv add "openaivec[polars]"`.
 The minimum supported Polars version is 1.32.3.
-`import openaivec` does not require Polars and does not register `.ai`.
-`from openaivec import polars_ext` registers `.ai` on `pl.DataFrame` and
-`pl.LazyFrame` only. If either class already has an `.ai` namespace from
-another extension, the import raises `RuntimeError` without replacing it or
-registering the other class. Neither `pl.Expr` nor `pl.Series` is extended.
+`import openaivec` does not require Polars and does not register either namespace.
+`from openaivec import polars_ext` checks and registers `.ai` and `.aio` on
+`pl.DataFrame` and `pl.LazyFrame` only. If either `.ai` name is already in use,
+the import raises `RuntimeError` without registering any names. If only an
+`.aio` namespace conflict exists, the import issues a `RuntimeWarning` and
+registers only `.ai` on both classes; neither existing `.aio` name is replaced and
+neither new `.aio` name is registered. If the warning is treated as an error,
+it occurs before any registration. Neither `pl.Expr` nor `pl.Series` is extended.
 
 ## POLARS-001: API and execution boundary
 
@@ -21,11 +24,18 @@ registering the other class. Neither `pl.Expr` nor `pl.Series` is extended.
 | `.ai.task(column, task, *, output, ...)` | `.ai.collect_task(column, task, *, output, ...)` |
 | `.ai.embeddings(column, *, output, ...)` | `.ai.collect_embeddings(column, *, output, ...)` |
 
+Use `.ai` for synchronous calls. Use the same method names on `.aio` and
+`await` the result for asynchronous calls. The `.aio` methods also accept
+`max_concurrency`.
+
 Every operation returns a new `pl.DataFrame`, keeping the original columns,
 values, and row order and appending one output column at the end. For `LazyFrame`,
 the original rows and columns are those produced by the plan. The operation
 checks local arguments, calls `collect()` once, then applies the same processing
-as for `DataFrame`. There is no conversion to pandas.
+as for `DataFrame`. The asynchronous operation runs frame preparation (including
+`collect()`) and output construction in a worker thread, not directly on the
+event loop. Inference uses the async SDK on the event loop, not a worker thread.
+There is no conversion to pandas.
 
 Filter and project before calling a `collect_*` method. Only the selected input
 column's values are sent as row data. To use several columns, explicitly build a
@@ -49,9 +59,9 @@ result = (
 )
 ```
 
-The operations are synchronous. Processing data that still does not fit in
-memory after filtering and projection, asynchronous operations, multimodal
-inputs, automatic schema inference, and persistent caches are out of scope.
+Processing data that still does not fit in memory after filtering and projection,
+multimodal inputs, automatic schema inference, and persistent caches are out of
+scope.
 
 ## POLARS-002: Zero rows and null inputs
 
@@ -100,18 +110,20 @@ rows and regardless of vector dimension.
 
 ## POLARS-004: Cache, batching, and SDK options
 
-Each operation that has non-`null` inputs uses one in-memory `BatchCache` and
-delegates to `BatchResponses` or `BatchEmbeddings`. The cache is released even
-on failure; operations never share it and never close the caller's client.
-With `batch_size=1` and no retries, input `["b", null, "a", "b"]` sends `["b"]`
-and then `["a"]` to a provider that maps `"b"` to `"B"` and `"a"` to `"A"`;
-the output column contains `["B", null, "A", "B"]`. A batch can require more than one real
-request because of provider limits or retries. There is no exactly-once
-request guarantee.
+Each operation that has non-`null` inputs uses one in-memory cache: `BatchCache`
+with `BatchResponses` or `BatchEmbeddings` for `.ai`, and `AsyncBatchCache`
+with `AsyncBatchResponses` or `AsyncBatchEmbeddings` for `.aio`. The cache is
+released even on failure or cancellation; operations never share it and never
+close the inference client. With `batch_size=1` and no retries, synchronous
+input `["b", null, "a", "b"]` sends `["b"]` and then `["a"]` to a provider that
+maps `"b"` to `"B"` and `"a"` to `"A"`; the output column contains
+`["B", null, "A", "B"]`. A batch can require more than one real request because
+of provider limits or retries. There is no exactly-once request guarantee.
 
 | Option | Behavior |
 | --- | --- |
 | `batch_size=None` | Use core auto-tuning. Positive integers set a fixed batch size; nonpositive integers select all remaining inputs for one cache batch, subject to core request limits. |
+| `max_concurrency=8` | `.aio` only. A positive integer (not a boolean). Invalid types raise `TypeError`; zero or negative values raise `ValueError`. This local argument check runs even for zero rows or all-`null` inputs. |
 | `show_progress=True` | Show progress only in notebook environments, like the pandas accessors. |
 | `retry_policy=None` | Use the SDK's transport retries. An explicit `RetryPolicy` delegates retry handling to the core. |
 | `max_validation_retries=3` | Additional validation corrections for `responses` and `task`; `0` disables corrections. |
@@ -119,6 +131,8 @@ request guarantee.
 | Additional SDK keyword arguments | Pass options such as `reasoning` or `dimensions` to the corresponding SDK method, subject to the core's protected request fields. Provider-specific options are checked by the core or SDK when there is work. `multimodal` is not accepted. |
 
 Client and model selection use the [shared authentication and configuration](../authentication.md).
+`.aio` uses the configured async client (`set_async_client`), independently of
+the synchronous client.
 See [model selection](../model-migration.md#choose-a-model-and-reasoning-setting) for public
 OpenAI model IDs and compatible reasoning settings. For Azure OpenAI, use your Azure
 deployment name rather than a public OpenAI model ID.
@@ -131,6 +145,35 @@ row positions. For `responses` and `task`, only a `None` result from the core
 means no parsed response; its output is `null`. Transport errors, response ID
 or count mismatches, and conversion errors propagate. No partial `DataFrame`
 is returned. Requests already sent are not guaranteed to be cancelled.
+
+## POLARS-007: Asynchronous concurrency and cancellation
+
+`max_concurrency` caps in-flight requests within one `.aio` operation, not
+across operations. It is separate from `batch_size`: several batches can
+overlap, but one batch may send sequential requests because of provider limits
+or retries. There is no rate limit on requests or tokens per minute.
+
+For `batch_size=1`, `max_concurrency=2`, and no retries or provider splits,
+input `["b", null, "a", "b", "c"]` has three unique inputs. If the first two
+requests are blocked, the third waits for a slot. Even if `"a"` and `"c"`
+complete before `"b"`, results are restored to row positions as
+`["B", null, "A", "B", "C"]`. Completion order does not determine row order.
+
+```python
+async def summarize(reviews: pl.LazyFrame) -> pl.DataFrame:
+    return await reviews.filter(pl.col("published")).select("review").aio.collect_responses(
+        "review", "Summarize in a sentence.", output="summary",
+        batch_size=16, max_concurrency=4, reasoning={"effort": "none"},
+    )
+```
+
+An unhandled batch failure stops queued batches and cancels and drains other
+batch workers. On caller cancellation, the operation stops queued work once
+it observes cancellation, drains its workers, releases the cache, and propagates
+cancellation rather than returning a partial `DataFrame`. Work already sent to
+the provider and local frame work already running in a worker thread are not
+guaranteed to stop. If cancellation occurs while `collect()` is running,
+there is no subsequent inference for that operation.
 
 ## Glossary
 
@@ -149,16 +192,16 @@ is returned. Requests already sent are not guaranteed to be cancelled.
 | P-11 | response model | A Pydantic `BaseModel` subclass describing structured responses. Field annotations determine the Polars dtype. | POLARS-003 |
 | P-12 | response format | The selected Python type: `str` or a response model. For `task` this comes from the `PreparedTask`. | POLARS-001, 003 |
 | P-13 | `PreparedTask` | An immutable pair of instructions and a response format, supplied as `task`. | POLARS-001, 003 |
-| P-14 | operation | One call of an extension method that waits for a materialized `DataFrame` or raises an exception. `LazyFrame` delays preprocessing, not the method's result. | POLARS-001, 004, 005 |
+| P-14 | operation | One synchronous call or awaited asynchronous call of an extension method. On success it returns a materialized `DataFrame`. `LazyFrame` delays preprocessing, not the method's result. | POLARS-001, 004, 005, 007 |
 | P-15 | batch | A group of inputs managed by the core cache. Its size does not promise a single real request. | POLARS-002, 004 |
 | P-16 | real request | One send to the provider, including sends caused by retries or provider-limit splits. | POLARS-004, 005 |
-| P-17 | cache | The operation-owned in-memory `BatchCache` used for batching and deduplication. A persistent cache stores results across processes and is out of scope. | POLARS-001, 004 |
+| P-17 | cache | The operation-owned in-memory `BatchCache` or `AsyncBatchCache` used for batching and deduplication. A persistent cache stores results across processes and is out of scope. | POLARS-001, 004, 007 |
 | P-18 | deduplication | Reuse for identical non-`null` strings within an operation; repeated row positions still each get an output. | POLARS-002, 004, 005 |
 | P-19 | inference API | The configured Responses or Embeddings endpoint; excludes Polars I/O and functions in a lazy plan. | POLARS-001, 004 |
 | P-20 | no parsed response | The core returns Python `None` for a non-`null` input; this is not an exception or an input `null`. | POLARS-005 |
 | P-21 | dtype | A Polars column type. `String`, `Null`, `Boolean`, `Int64`, `Float64`, `Float32`, `List`, and `Struct` are Polars names, not Python annotations. | POLARS-002, 003 |
 | P-22 | Struct field | A named value within a `Struct`; its name and type come from a declared response model field. | POLARS-003 |
-| P-23 | `.ai` namespace | The class-level Polars extension name, installed on both frame classes or neither when a name conflicts. | POLARS-001, 006 |
+| P-23 | `.ai` namespace | The class-level Polars extension name for synchronous calls, installed on both frame classes. An `.ai` conflict prevents import. | POLARS-001, 006 |
 | P-24 | response ID | The core's identifier for matching a provider response to a request input, not a row position. | POLARS-005 |
 | P-25 | embedding | A numeric vector stored as `List(Float32)`. Dimension is the number of values in one vector, not part of its dtype. | POLARS-001 to 004 |
 | P-26 | SDK option | A keyword argument forwarded to the SDK; transport retries, validation corrections, and request limits have separate controls. | POLARS-002, 004, 005 |
@@ -171,8 +214,21 @@ is returned. Requests already sent are not guaranteed to be cancelled.
 | P-33 | inference client | The configured SDK instance that sends requests to a provider using the configured model or deployment name. The extension does not resolve it without non-`null` inputs and never closes it. | POLARS-002, 004 |
 | P-34 | request limit | A provider item or token bound applied by the core to requests, not a row count in the `DataFrame`. | POLARS-002, 004 |
 | P-35 | transport retry | A retry of a real request after a retryable transport failure, distinct from a validation correction for a malformed response. | POLARS-004, 005 |
-| P-36 | optional extra | The optional dependency set selected by `openaivec[polars]`; installing it alone does not register `.ai`. | POLARS-006 |
+| P-36 | optional extra | The optional dependency set selected by `openaivec[polars]`; installing it alone does not register either namespace. | POLARS-006 |
 | P-37 | inference UDF | A user-defined function that would send inference requests from inside a Polars plan. This extension does not create one. | POLARS-001 |
 | P-38 | public OpenAI model ID | A model identifier for the public OpenAI API; it does not establish availability in Azure or Fabric. | POLARS-004 |
 | P-39 | Azure deployment name | The name of a deployment in the caller's Azure OpenAI resource. It is the model setting for Azure requests. | POLARS-004 |
 | P-40 | validation correction | An additional Responses attempt prompted by a failed structured-output validation. It is not a transport retry. | POLARS-004 |
+| P-41 | `.aio` namespace | The class-level Polars extension name for asynchronous calls. If either class already uses that name, this extension does not install it on either class. | POLARS-001, 004, 006, 007 |
+| P-42 | `max_concurrency` | The per-operation upper bound on the number of in-flight requests for `.aio`. It is independent of request size and is not a rate limit. | POLARS-001, 004, 007 |
+| P-43 | in-flight request | A real request whose send has started and not yet finished or been cancelled locally. Each batch worker keeps its slot during SDK retry backoff. | POLARS-007 |
+| P-44 | event loop | The caller's asyncio scheduler on which asynchronous inference and batch workers run. | POLARS-001, 007 |
+| P-45 | worker thread | A thread used for local frame work so it does not run directly on the event loop. It does not send inference requests. | POLARS-001, 007 |
+| P-46 | cancellation | The caller stops awaiting the asynchronous operation by cancelling its task. This stops local pending work, not necessarily processing already started on another thread or at the provider. | POLARS-004, 005, 007 |
+| P-47 | batch worker | An asyncio task of the core that processes cache batches. Draining means waiting for it to terminate before the operation exits. It is not a worker thread. | POLARS-007 |
+| P-48 | queued batch | A batch waiting for a batch worker or a slot, not yet admitted for inference. | POLARS-007 |
+| P-49 | slot | Capacity for one batch's sequential inference work within `max_concurrency`. | POLARS-007 |
+| P-50 | completion order | The order in which requests finish, distinct from the row order of the materialized frame. | POLARS-007 |
+| P-51 | namespace conflict | An extension name is already present on at least one of the frame classes. It is never overwritten by the Polars extension. | POLARS-006 |
+| P-52 | rate limit | A bound on requests or tokens during a period, such as a minute, not a bound on in-flight requests. | POLARS-007 |
+| P-53 | batch failure | An error the core does not recover from within a batch. It is distinct from a request that succeeds after a retry, no parsed response, and caller cancellation. | POLARS-007 |

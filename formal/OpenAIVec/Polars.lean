@@ -7,7 +7,7 @@ open OpenAIVec.Execution (restoreOrder unseenKeys)
 
 inductive Failure where
   | arguments | format | preprocess | missing | collision | dtype
-  | count | transport | ids | conversion | emptyInput | namespaceTaken
+  | count | transport | ids | conversion | emptyInput | namespaceTaken | cancelled
   deriving DecidableEq, Inhabited, Lean.ToJson
 
 inductive Dtype where
@@ -242,6 +242,178 @@ theorem namespace_collision_leaves_both_unchanged (dataFrameTaken lazyFrameTaken
 
 theorem free_namespaces_install_together : register false false = ((true, true), none) := rfl
 
+structure Registration where
+  ai : Bool × Bool
+  aio : Bool × Bool
+  error : Option Failure
+  warning : Option Failure
+
+def registerAccessors (ai aio : Bool × Bool) : Registration :=
+  let (ai, error) := register ai.1 ai.2
+  if error.isSome then ⟨ai, aio, error, none⟩ else
+    let (aio, warning) := register aio.1 aio.2
+    ⟨ai, aio, none, warning⟩
+
+theorem sync_conflict_aborts_registration (ai aio : Bool × Bool) (taken : (ai.1 || ai.2) = true) :
+    registerAccessors ai aio = ⟨ai, aio, some .namespaceTaken, none⟩ := by
+  simp [registerAccessors, register, taken]
+
+theorem async_conflict_keeps_sync_registration (aio : Bool × Bool) (taken : (aio.1 || aio.2) = true) :
+    registerAccessors (false, false) aio = ⟨(true, true), aio, none, some .namespaceTaken⟩ := by
+  simp [registerAccessors, register, taken]
+
+namespace Async
+
+/-- Observable transitions for singleton batches without splits or retries.
+Admission and completion are separate events; a stopped operation must still
+join already admitted work. The scheduler does not assume fair progress. -/
+inductive Event where
+  | admit
+  | complete (key : String) (value : Option Json)
+  | stop (failure : Failure)
+  | join (key : String)
+
+structure Dispatch where
+  queued : List String
+  running : List String := []
+  sent : List String := []
+  completed : List (String × Option Json) := []
+  stopped : Option Failure := none
+
+def initial (rows : List Row) : Dispatch :=
+  { queued := (singletonBatches [] (present rows)).flatten }
+
+def step (limit : Nat) (s : Dispatch) : Event → Dispatch
+  | .admit =>
+    if s.stopped.isNone ∧ s.running.length < limit then
+      match s.queued with
+      | [] => s
+      | key :: rest => { s with queued := rest, running := key :: s.running, sent := s.sent ++ [key] }
+    else s
+  | .complete key value =>
+    if s.stopped.isNone ∧ key ∈ s.running then
+      { s with running := s.running.erase key, completed := s.completed ++ [(key, value)] }
+    else s
+  | .stop error => if s.stopped.isNone then { s with stopped := some error } else s
+  | .join key => if s.stopped.isSome then { s with running := s.running.erase key } else s
+
+def run (limit : Nat) (rows : List Row) (events : List Event) : Dispatch :=
+  events.foldl (step limit) (initial rows)
+
+private theorem bounded_step (limit : Nat) (s : Dispatch) (e : Event) (bound : s.running.length ≤ limit) :
+    (step limit s e).running.length ≤ limit := by
+  cases e with
+  | admit =>
+    simp only [step]
+    split
+    · rename_i free
+      cases s.queued <;> simp_all <;> omega
+    · exact bound
+  | complete key value =>
+    simp only [step]
+    split
+    · exact Nat.le_trans (List.length_erase_le) bound
+    · exact bound
+  | stop error => simp [step]; split <;> exact bound
+  | join key =>
+    simp only [step]
+    split
+    · exact Nat.le_trans (List.length_erase_le) bound
+    · exact bound
+
+theorem reachable_bound (limit : Nat) (rows : List Row) (events : List Event) :
+    (run limit rows events).running.length ≤ limit := by
+  have fold (s : Dispatch) (bound : s.running.length ≤ limit) :
+      (events.foldl (step limit) s).running.length ≤ limit := by
+    induction events generalizing s with
+    | nil => exact bound
+    | cons e _ ih => exact ih _ (bounded_step limit s e bound)
+  exact fold _ (Nat.zero_le _)
+
+theorem full_does_not_admit (limit : Nat) (s : Dispatch) (full : limit ≤ s.running.length) :
+    step limit s .admit = s := by
+  simp [step, Nat.not_lt_of_ge full]
+
+private theorem ordered_step (limit : Nat) (s : Dispatch) (e : Event) :
+    (step limit s e).sent ++ (step limit s e).queued = s.sent ++ s.queued := by
+  cases e with
+  | admit =>
+    simp only [step]
+    split
+    · cases queued : s.queued <;> simp [queued, List.append_assoc]
+    · rfl
+  | complete key value => simp only [step]; split <;> rfl
+  | stop error => simp only [step]; split <;> rfl
+  | join key => simp only [step]; split <;> rfl
+
+theorem issued_prefix_matches_deduplication (limit : Nat) (rows : List Row) (events : List Event) :
+    (run limit rows events).sent ++ (run limit rows events).queued = (singletonBatches [] (present rows)).flatten := by
+  have fold (s : Dispatch) :
+      (events.foldl (step limit) s).sent ++ (events.foldl (step limit) s).queued = s.sent ++ s.queued := by
+    induction events generalizing s with
+    | nil => rfl
+    | cons e tail ih => simpa [List.foldl_cons, ordered_step] using ih (step limit s e)
+  exact fold _
+
+private theorem stopped_step (limit : Nat) (s : Dispatch) (e : Event) (error : Failure)
+    (stopped : s.stopped = some error) :
+    (step limit s e).sent = s.sent ∧ (step limit s e).stopped = some error := by
+  cases e <;> simp [step, stopped]
+
+theorem stopped_never_sends (limit : Nat) (s : Dispatch) (events : List Event) (error : Failure)
+    (stopped : s.stopped = some error) :
+    (events.foldl (step limit) s).sent = s.sent ∧ (events.foldl (step limit) s).stopped = some error := by
+  induction events generalizing s with
+  | nil => exact ⟨rfl, stopped⟩
+  | cons e _ ih =>
+    have next := stopped_step limit s e error stopped
+    have rest := ih (step limit s e) next.2
+    exact ⟨rest.1.trans next.1, rest.2⟩
+
+def publish (request : Request) (frame : Frame) (s : Dispatch) : Option (Except Failure Output) :=
+  if s.running ≠ [] then none else
+    match s.stopped with
+    | some error => some (.error error)
+    | none => if s.queued ≠ [] then none else
+      some (match (present frame.rows).mapM (fun key => List.lookup key s.completed) with
+        | none => .error .count
+        | some values => finish request frame Except.ok values)
+
+theorem publish_waits_for_drain (request : Request) (frame : Frame) (s : Dispatch) (active : s.running ≠ []) :
+    publish request frame s = none := by
+  simp [publish, active]
+
+theorem drained_failure_never_publishes (request : Request) (frame : Frame) (s : Dispatch) (error : Failure)
+    (stopped : s.stopped = some error) (joined : s.running = []) :
+    publish request frame s = some (.error error) := by
+  simp [publish, stopped, joined]
+
+theorem publish_uses_row_keys (request : Request) (frame : Frame) (s : Dispatch) (lookup : String → Option Json)
+    (joined : s.running = []) (started : s.queued = []) (healthy : s.stopped = none)
+    (results : ∀ key ∈ present frame.rows, List.lookup key s.completed = some (lookup key)) :
+    publish request frame s =
+      some (.ok ⟨frame.columns ++ [request.output], frame.rows.map fun row => (row, row.2.bind lookup)⟩) := by
+  have align (keys : List String) (found : ∀ key ∈ keys, List.lookup key s.completed = some (lookup key)) :
+      keys.mapM (fun key => List.lookup key s.completed) = some (restoreOrder lookup keys) := by
+    induction keys with
+    | nil => rfl
+    | cons key rest ih =>
+      have head := found key (by simp)
+      have tail := ih (fun k member => found k (by simp [member]))
+      simp [List.mapM_cons, head, tail, restoreOrder]
+  have unchanged (values : List (Option Json)) :
+      values.mapM (fun value => value.mapM (m := Except Failure) Except.ok) = .ok values := by
+    induction values with
+    | nil => rfl
+    | cons value rest ih =>
+      rw [List.mapM_cons, ih]
+      cases value <;> rfl
+  have count : (restoreOrder lookup (present frame.rows)).length = (present frame.rows).length := by
+    simp [restoreOrder]
+  simp [publish, joined, started, healthy, align _ results, finish, unchanged, count, scatter_for_lookup]
+
+end Async
+
 private structure Probe where
   id : String
   rows : List (Option String) := []
@@ -296,11 +468,31 @@ private def probeJson (probe : Probe) : Json :=
     ("expected", Json.mkObj [("collects", toJson trace.collects), ("sent", toJson trace.sent),
       ("result", encodeOutput trace.result)])]
 
-private def namespaceProbe (id : String) (dataFrameTaken lazyFrameTaken : Bool) : Json :=
-  let ((dataFrame, lazyFrame), error) := register dataFrameTaken lazyFrameTaken
-  Json.mkObj [("id", toJson id), ("dataFrameTaken", toJson dataFrameTaken), ("lazyFrameTaken", toJson lazyFrameTaken),
-    ("expected", Json.mkObj [("dataFrame", toJson dataFrame), ("lazyFrame", toJson lazyFrame),
-      ("error", toJson error)])]
+private def namespaceProbe (id : String) (ai aio : Bool × Bool) : Json :=
+  let result := registerAccessors ai aio
+  Json.mkObj [("id", toJson id), ("taken", toJson [ai.1, ai.2, aio.1, aio.2]),
+    ("expected", Json.mkObj [("ai", toJson [result.ai.1, result.ai.2]),
+      ("aio", toJson [result.aio.1, result.aio.2]), ("error", toJson result.error), ("warning", toJson result.warning)])]
+
+private def asyncProbe (id operation mode : String) (deferred : Bool) (order : List String) : Json :=
+  let inputs := [some "b", none, some "a", some "b", some "c"]
+  let frame : Frame := ⟨["tag", "text"], .string, inputs.zipIdx.map fun (text, tag) => (tag, text)⟩
+  let limit := 2
+  let wave := List.replicate (limit + 1) Async.Event.admit
+  let blocked := Async.run limit frame.rows wave
+  let body (key : String) : Option Json :=
+    some (if operation = "embeddings" then toJson [key.toList.head!.toNat, key.length] else toJson key.toUpper)
+  let tail := if mode = "success" then order.flatMap fun key => [.complete key (body key), .admit]
+    else [.stop (if mode = "cancel" then .cancelled else .transport), .admit] ++ blocked.running.map .join
+  let final := Async.run limit frame.rows (wave ++ tail)
+  let outcome := match Async.publish { deferred } frame final with
+    | some result => encodeOutput result
+    | none => Json.mkObj [("pending", toJson true)]
+  Json.mkObj [("id", toJson id), ("inputs", toJson inputs), ("operation", toJson operation), ("mode", toJson mode),
+    ("deferred", toJson deferred), ("limit", toJson limit), ("order", toJson order),
+    ("expected", Json.mkObj [("blocked", toJson (blocked.sent.map fun key => [key])),
+      ("sent", toJson (final.sent.map fun key => [key])), ("completed", toJson (final.completed.map Prod.fst)),
+      ("active", toJson final.running.length), ("result", outcome)])]
 
 def cases : List (String × Json) := [
   ("POLARS-001", toJson ([
@@ -336,7 +528,15 @@ def cases : List (String × Json) := [
     { id := "conversion-failure", fault := "overflow", format := "overflow", rows := [some "b", some "a"] },
     { id := "no-parsed-response", rows := [some "b", some "no-parse", none, some "no-parse"] }
   ].map probeJson)),
-  ("POLARS-006", toJson [namespaceProbe "namespace-eager-taken" true false,
-    namespaceProbe "namespace-lazy-taken" false true, namespaceProbe "namespace-free" false false])]
+  ("POLARS-006", toJson [namespaceProbe "namespace-eager-taken" (true, false) (false, false),
+    namespaceProbe "namespace-lazy-taken" (false, true) (false, false),
+    namespaceProbe "namespace-free" (false, false) (false, false),
+    namespaceProbe "namespace-eager-async-taken" (false, false) (true, false),
+    namespaceProbe "namespace-lazy-async-taken" (false, false) (false, true)]),
+  ("POLARS-007", toJson [
+    asyncProbe "async-reversed-responses" "responses" "success" false ["a", "c", "b"],
+    asyncProbe "async-reversed-embeddings" "embeddings" "success" true ["a", "c", "b"],
+    asyncProbe "async-transport-failure" "task" "failure" true [],
+    asyncProbe "async-caller-cancel" "embeddings" "cancel" false []])]
 
 end OpenAIVec.Polars

@@ -42,10 +42,17 @@ The regular pytest suite skips generated comparisons when fixtures are absent.
 For Polars, the model treats source row data, schema inspection, SDK replies,
 and value conversion as boundary inputs. `singletonBatches` represents
 `batch_size=1` with no retries or provider splits; it is not a request-count
-claim for real providers. The case comparisons retain observed send order and
-exercise the public eager/lazy accessors using a fake SDK. Focused Python
-tests also check the concrete Pydantic-to-Polars type mapping. Run the same
-Polars tests on Python 3.11 with `--with 'polars==1.32.3'` to check the floor.
+claim for real providers. `Polars.Async` models admission, completion, stop,
+and join separately. It checks the bound and preservation of the first-seen
+prefix, no admission after stop, and row alignment from completed values.
+It does not model event-loop scheduling, threads, or remote cancellation.
+Comparisons retain observed send order across the public `.ai` and `.aio`
+eager/lazy accessors. Concurrent comparisons gate the real async SDK through
+a fake HTTP transport to observe a saturated wave, reversed completion,
+failure, and cancellation. Focused Python tests also check concrete dtype
+conversion, thread execution of `collect()`, and repeated cancellation during
+drain. Run the same Polars tests on Python 3.11 with `--with 'polars==1.32.3'`
+to check the floor.
 
 The replay target is `Verify`, which imports every model module. The `--fresh`
 mode checks it and its transitive imports from an empty kernel environment.

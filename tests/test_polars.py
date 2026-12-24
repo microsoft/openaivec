@@ -1,24 +1,26 @@
+import asyncio
 import importlib
 import json
 import subprocess
 import sys
 import textwrap
+import threading
 from types import SimpleNamespace
 from typing import Annotated, Literal
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 import tiktoken
-from httpx import Request
-from openai import APIConnectionError, OpenAI
+from openai import APIConnectionError, AsyncOpenAI, InternalServerError, OpenAI
 from pydantic import BaseModel, Field, ValidationError, field_serializer
 
 import openaivec
 from openaivec import EmbeddingLimits, PreparedTask
-from openaivec._cache import BatchCache
+from openaivec._cache import AsyncBatchCache, BatchCache
 from openaivec._embeddings import BatchEmbeddings
 from openaivec._provider import CONTAINER
-from openaivec._responses import BatchResponses
+from openaivec._responses import AsyncBatchResponses, BatchResponses
 
 pl = pytest.importorskip("polars")
 importlib.import_module("openaivec.polars_ext")
@@ -56,6 +58,15 @@ def sdk(monkeypatch):
     return client
 
 
+@pytest.fixture
+def async_sdk(sdk):
+    client = Mock(spec=AsyncOpenAI)
+    client.responses = SimpleNamespace(parse=AsyncMock(side_effect=_echo))
+    client.embeddings = SimpleNamespace(create=AsyncMock(side_effect=_embed))
+    openaivec.set_async_client(client)
+    return client
+
+
 def _sent(sdk, operation):
     if operation == "embeddings":
         return [call.kwargs["input"] for call in sdk.embeddings.create.call_args_list]
@@ -65,8 +76,9 @@ def _sent(sdk, operation):
     ]
 
 
-def _call(frame, operation, *, column="text", output="out", **kwargs):
-    method = getattr(frame.ai, f"collect_{operation}" if isinstance(frame, pl.LazyFrame) else operation)
+def _call(frame, operation, *, column="text", output="out", asynchronous=False, **kwargs):
+    namespace = frame.aio if asynchronous else frame.ai
+    method = getattr(namespace, f"collect_{operation}" if isinstance(frame, pl.LazyFrame) else operation)
     if operation == "embeddings":
         return method(column, output=output, **kwargs)
     if operation == "task":
@@ -77,29 +89,35 @@ def _call(frame, operation, *, column="text", output="out", **kwargs):
 
 @pytest.mark.parametrize("operation", ["responses", "task", "embeddings"])
 @pytest.mark.parametrize("lazy", [False, True])
-def test_polars_accessors_share_ordered_core_batching(sdk, operation, lazy):
+async def test_polars_accessors_share_ordered_core_batching(sdk, async_sdk, operation, lazy):
     frame = pl.DataFrame({"n": [4, 3, 2, 1], "text": ["b", None, "a", "b"], "other": ["private"] * 4})
     source = frame.lazy() if lazy else frame
     options = {"dimensions": 2} if operation == "embeddings" else {"reasoning": {"effort": "none"}}
-    for batch_size, expected_sent in [(1, [["b"], ["a"]]), (0, [["b", "a"]])]:
-        result = _call(source, operation, batch_size=batch_size, **options)
-        assert result is not frame
-        assert result.columns == [*frame.columns, "out"]
-        assert result.drop("out").equals(frame)
-        if operation == "embeddings":
-            assert result["out"].dtype == pl.List(pl.Float32)
-            assert result["out"].to_list() == [[98.0, 1.0], None, [97.0, 1.0], [98.0, 1.0]]
-            assert sdk.embeddings.create.call_args.kwargs["model"] == "fake-embeddings-deployment"
-            assert sdk.embeddings.create.call_args.kwargs["dimensions"] == 2
-        else:
-            assert result["out"].dtype == pl.String
-            assert result["out"].to_list() == ["B", None, "A", "B"]
-            assert sdk.responses.parse.call_args.kwargs["model"] == "fake-responses-deployment"
-            assert sdk.responses.parse.call_args.kwargs["reasoning"] == {"effort": "none"}
-        assert _sent(sdk, operation) == expected_sent
-        sdk.responses.parse.reset_mock()
-        sdk.embeddings.create.reset_mock()
-    sdk.close.assert_not_called()
+    for asynchronous, client in [(False, sdk), (True, async_sdk)]:
+        for batch_size, expected_sent in [(1, [["b"], ["a"]]), (0, [["b", "a"]])]:
+            concurrency = {"max_concurrency": 1} if asynchronous else {}
+            result = _call(
+                source, operation, asynchronous=asynchronous, batch_size=batch_size, **options, **concurrency
+            )
+            if asynchronous:
+                result = await result
+            assert result is not frame
+            assert result.columns == [*frame.columns, "out"]
+            assert result.drop("out").equals(frame)
+            if operation == "embeddings":
+                assert result["out"].dtype == pl.List(pl.Float32)
+                assert result["out"].to_list() == [[98.0, 1.0], None, [97.0, 1.0], [98.0, 1.0]]
+                assert client.embeddings.create.call_args.kwargs["model"] == "fake-embeddings-deployment"
+                assert client.embeddings.create.call_args.kwargs["dimensions"] == 2
+            else:
+                assert result["out"].dtype == pl.String
+                assert result["out"].to_list() == ["B", None, "A", "B"]
+                assert client.responses.parse.call_args.kwargs["model"] == "fake-responses-deployment"
+                assert client.responses.parse.call_args.kwargs["reasoning"] == {"effort": "none"}
+            assert _sent(client, operation) == expected_sent
+            client.responses.parse.reset_mock()
+            client.embeddings.create.reset_mock()
+        client.close.assert_not_called()
 
 
 def test_lazy_preprocessing_collects_source_once_before_sending(sdk, monkeypatch):
@@ -162,7 +180,7 @@ _STRUCT_DTYPE = pl.Struct(
 
 
 @pytest.mark.parametrize("operation", ["responses", "task"])
-def test_struct_uses_validated_attributes_and_preserves_parent_null(sdk, operation):
+async def test_struct_uses_validated_attributes_and_preserves_parent_null(sdk, async_sdk, operation):
     def respond(**kwargs):
         (row,) = json.loads(kwargs["input"])["user_messages"]
         if row["body"] == "no-parse":
@@ -182,12 +200,8 @@ def test_struct_uses_validated_attributes_and_preserves_parent_null(sdk, operati
             )
         )
 
-    sdk.responses.parse.side_effect = respond
     frame = pl.DataFrame({"text": [None, "all-null", "full", "no-parse", "no-parse"]}).lazy()
-    result = _call(frame, operation, response_format=_Structured, batch_size=1)
-    assert result["out"].dtype == _STRUCT_DTYPE
-    assert result["out"].is_null().to_list() == [True, False, False, True, True]
-    assert result["out"].to_list() == [
+    expected = [
         None,
         dict.fromkeys(["children", "active", "count", "scores", "rating"]),
         {
@@ -200,26 +214,42 @@ def test_struct_uses_validated_attributes_and_preserves_parent_null(sdk, operati
         None,
         None,
     ]
-    assert _sent(sdk, operation) == [["all-null"], ["full"], ["no-parse"]]
+    for asynchronous, client in [(False, sdk), (True, async_sdk)]:
+        client.responses.parse.side_effect = respond
+        concurrency = {"max_concurrency": 1} if asynchronous else {}
+        result = _call(
+            frame, operation, response_format=_Structured, batch_size=1, asynchronous=asynchronous, **concurrency
+        )
+        if asynchronous:
+            result = await result
+        assert result["out"].dtype == _STRUCT_DTYPE
+        assert result["out"].is_null().to_list() == [True, False, False, True, True]
+        assert result["out"].to_list() == expected
+        assert _sent(client, operation) == [["all-null"], ["full"], ["no-parse"]]
 
 
 @pytest.mark.parametrize("data,dtype", [([], pl.String), ([None, None], pl.Null), ([None], pl.String)])
-def test_no_work_returns_typed_output_without_resolving_client(monkeypatch, data, dtype):
+async def test_no_work_returns_typed_output_without_resolving_client(monkeypatch, data, dtype):
     def unexpected(kind):
         pytest.fail(f"Resolved a provider dependency for {kind}")
 
     monkeypatch.setattr(CONTAINER, "resolve", unexpected)
     frame = pl.DataFrame({"text": pl.Series(data, dtype=dtype)})
-    for operation, extra, expected_dtype in [
-        ("responses", {}, pl.String),
-        ("task", {"response_format": _Structured}, _STRUCT_DTYPE),
-        ("embeddings", {}, pl.List(pl.Float32)),
-    ]:
-        result = _call(frame.lazy(), operation, **extra)
-        assert result["out"].to_list() == data
-        assert result["out"].dtype == expected_dtype
-    with pytest.raises(ValueError, match="output"):
-        frame.ai.responses("text", "echo", output="text")
+    for asynchronous in (False, True):
+        for operation, extra, expected_dtype in [
+            ("responses", {}, pl.String),
+            ("task", {"response_format": _Structured}, _STRUCT_DTYPE),
+            ("embeddings", {}, pl.List(pl.Float32)),
+        ]:
+            result = _call(frame.lazy(), operation, asynchronous=asynchronous, **extra)
+            if asynchronous:
+                result = await result
+            assert result["out"].to_list() == data
+            assert result["out"].dtype == expected_dtype
+        with pytest.raises(ValueError, match="output"):
+            result = _call(frame, "responses", output="text", asynchronous=asynchronous)
+            if asynchronous:
+                await result
 
 
 def test_literal_column_name_and_strings_are_not_normalized(sdk):
@@ -344,7 +374,7 @@ def test_response_id_and_struct_conversion_errors_propagate(sdk):
     assert frame.columns == ["text"]
 
 
-def _namespace_observation(occupied):
+def _namespace_observation(taken, *, strict=False):
     observed = subprocess.run(
         [
             sys.executable,
@@ -352,36 +382,47 @@ def _namespace_observation(occupied):
             textwrap.dedent("""\
                 import json
                 import sys
+                import warnings
                 import polars as pl
                 import openaivec
 
-                occupied = sys.argv[1]
                 class Other:
                     def __init__(self, obj):
                         pass
 
-                assert not hasattr(pl.DataFrame, "ai")
-                assert not hasattr(pl.LazyFrame, "ai")
-                if occupied == "dataframe":
-                    pl.api.register_dataframe_namespace("ai")(Other)
-                    used = pl.DataFrame
-                elif occupied == "lazyframe":
-                    pl.api.register_lazyframe_namespace("ai")(Other)
-                    used = pl.LazyFrame
+                registrations = [(frame, register, name) for name in ("ai", "aio") for frame, register in [
+                    (pl.DataFrame, pl.api.register_dataframe_namespace),
+                    (pl.LazyFrame, pl.api.register_lazyframe_namespace),
+                ]]
+                assert all(not hasattr(frame, name) for frame, _, name in registrations)
+                occupied = [slot for slot, present in zip(registrations, json.loads(sys.argv[1])) if present]
+                for _, register, name in occupied:
+                    register(name)(Other)
                 error = None
-                try:
-                    from openaivec import polars_ext
-                except RuntimeError as exc:
-                    assert ".ai" in str(exc)
-                    error = "namespaceTaken"
-                if occupied != "neither":
-                    assert used.ai is Other
-                assert not hasattr(pl.Expr, "ai")
-                assert not hasattr(pl.Series, "ai")
-                print(json.dumps({"dataFrame": hasattr(pl.DataFrame, "ai"),
-                                  "lazyFrame": hasattr(pl.LazyFrame, "ai"), "error": error}))
+                warning = None
+                with warnings.catch_warnings(record=True) as captured:
+                    warnings.simplefilter("error" if sys.argv[2] == "strict" else "always", RuntimeWarning)
+                    try:
+                        from openaivec import polars_ext
+                    except RuntimeError as exc:
+                        assert ".ai is already in use" in str(exc)
+                        error = "namespaceTaken"
+                    except RuntimeWarning as exc:
+                        assert ".aio is already in use" in str(exc)
+                        error = "warningAsError"
+                    if captured:
+                        (event,) = captured
+                        assert event.category is RuntimeWarning and ".aio is already in use" in str(event.message)
+                        warning = "namespaceTaken"
+                assert all(getattr(frame, name) is Other for frame, _, name in occupied)
+                assert not any(hasattr(cls, name) for cls in (pl.Expr, pl.Series) for name in ("ai", "aio"))
+                print(json.dumps({
+                    name: [hasattr(frame, name) for frame in (pl.DataFrame, pl.LazyFrame)]
+                    for name in ("ai", "aio")
+                } | {"error": error, "warning": warning}))
                 """),
-            occupied,
+            json.dumps(taken),
+            "strict" if strict else "normal",
         ],
         check=True,
         capture_output=True,
@@ -390,12 +431,23 @@ def _namespace_observation(occupied):
     return json.loads(observed.stdout)
 
 
-@pytest.mark.parametrize("occupied", ["dataframe", "lazyframe", "neither"])
-def test_namespace_registration_preflights_both_classes(occupied):
-    assert _namespace_observation(occupied) == {
-        "dataFrame": occupied != "lazyframe",
-        "lazyFrame": occupied != "dataframe",
-        "error": None if occupied == "neither" else "namespaceTaken",
+@pytest.mark.parametrize("lazy", [False, True])
+def test_async_namespace_conflict_preserves_sync_namespace(lazy):
+    taken = [False, False, not lazy, lazy]
+    assert _namespace_observation(taken) == {
+        "ai": [True, True],
+        "aio": [not lazy, lazy],
+        "error": None,
+        "warning": "namespaceTaken",
+    }
+
+
+def test_async_namespace_warning_as_error_leaves_both_pairs_unchanged():
+    assert _namespace_observation([False, False, True, False], strict=True) == {
+        "ai": [False, False],
+        "aio": [True, False],
+        "error": "warningAsError",
+        "warning": None,
     }
 
 
@@ -411,7 +463,7 @@ def _probe_response(case, **kwargs):
     (row,) = json.loads(kwargs["input"])["user_messages"]
     text = row["body"]
     if text == "a" and case["fault"] == "transport":
-        raise APIConnectionError(request=Request("POST", "https://example.invalid/v1/responses"))
+        raise APIConnectionError(request=httpx.Request("POST", "https://example.invalid/v1/responses"))
     if text == "no-parse":
         return SimpleNamespace(output_parsed=None)
     if case["format"] == "struct":
@@ -426,9 +478,19 @@ def _probe_response(case, **kwargs):
     )
 
 
-def _public_observation(case, source, options):
+async def _public_observation(case, source, options, asynchronous):
     try:
-        result = _call(source, case["operation"], **options, column=case["column"], output=case["output"], batch_size=1)
+        result = _call(
+            source,
+            case["operation"],
+            **options,
+            column=case["column"],
+            output=case["output"],
+            batch_size=1,
+            asynchronous=asynchronous,
+        )
+        if asynchronous:
+            result = await result
     except pl.exceptions.ColumnNotFoundError:
         return {"error": "preprocess"}
     except APIConnectionError:
@@ -454,11 +516,8 @@ def _public_observation(case, source, options):
     return {"columns": result.columns, "rows": [list(row) for row in result.rows()]}
 
 
-def _compare_polars_cases(cases, sdk, monkeypatch):
+async def _compare_polars_cases(cases, sdk, async_sdk, monkeypatch):
     for case in cases:
-        sdk.responses.parse.reset_mock()
-        sdk.embeddings.create.reset_mock()
-        sdk.responses.parse.side_effect = lambda **kwargs: _probe_response(case, **kwargs)
         polars_dtype = {"string": pl.String, "null": pl.Null, "other": pl.Int64}[case["dtype"]]
         texts = (
             case["rows"] if polars_dtype != pl.Int64 else [None if row is None else int(row) for row in case["rows"]]
@@ -487,49 +546,281 @@ def _compare_polars_cases(cases, sdk, monkeypatch):
                 "unsupported": _Unsupported,
             }[case["format"]]
 
-        collected = []
         collect = pl.LazyFrame.collect
-        parse = BatchResponses.parse
+        parse, async_parse = BatchResponses.parse, AsyncBatchResponses.parse
 
         def tracked_collect(plan, *args, **kwargs):
             if plan is source:
                 collected.append(plan)
             return collect(plan, *args, **kwargs)
 
-        def tamper(wrapper, inputs):
-            outputs = parse(wrapper, inputs)
+        def alter(outputs):
             return outputs[:-1] if case["fault"] == "short" else [*outputs, None]
 
-        with monkeypatch.context() as patch:
-            patch.setattr(pl.LazyFrame, "collect", tracked_collect)
-            if case["fault"] in ("short", "long"):
-                patch.setattr(BatchResponses, "parse", tamper)
-            result = _public_observation(case, source, options)
-        observation = {"collects": len(collected), "sent": _sent(sdk, case["operation"]), "result": result}
-        assert observation == case["expected"], case["id"]
+        async def async_tamper(wrapper, inputs):
+            return alter(await async_parse(wrapper, inputs))
+
+        for asynchronous, client in [(False, sdk), (True, async_sdk)]:
+            collected = []
+            client.responses.parse.reset_mock()
+            client.embeddings.create.reset_mock()
+            client.responses.parse.side_effect = lambda **kwargs: _probe_response(case, **kwargs)
+            with monkeypatch.context() as patch:
+                patch.setattr(pl.LazyFrame, "collect", tracked_collect)
+                if case["fault"] in ("short", "long"):
+                    if asynchronous:
+                        patch.setattr(AsyncBatchResponses, "parse", async_tamper)
+                    else:
+                        patch.setattr(BatchResponses, "parse", lambda wrapper, inputs: alter(parse(wrapper, inputs)))
+                concurrency = {"max_concurrency": 1} if asynchronous else {}
+                result = await _public_observation(case, source, options | concurrency, asynchronous)
+            observation = {"collects": len(collected), "sent": _sent(client, case["operation"]), "result": result}
+            assert observation == case["expected"], (case["id"], asynchronous)
 
 
-def test_lazy_execution_boundary_against_lean(contract_cases, sdk, monkeypatch):
-    _compare_polars_cases(contract_cases["POLARS-001"], sdk, monkeypatch)
+async def test_lazy_execution_boundary_against_lean(contract_cases, sdk, async_sdk, monkeypatch):
+    await _compare_polars_cases(contract_cases["POLARS-001"], sdk, async_sdk, monkeypatch)
 
 
-def test_missing_values_against_lean(contract_cases, sdk, monkeypatch):
-    _compare_polars_cases(contract_cases["POLARS-002"], sdk, monkeypatch)
+async def test_missing_values_against_lean(contract_cases, sdk, async_sdk, monkeypatch):
+    await _compare_polars_cases(contract_cases["POLARS-002"], sdk, async_sdk, monkeypatch)
 
 
-def test_column_checks_against_lean(contract_cases, sdk, monkeypatch):
-    _compare_polars_cases(contract_cases["POLARS-003"], sdk, monkeypatch)
+async def test_column_checks_against_lean(contract_cases, sdk, async_sdk, monkeypatch):
+    await _compare_polars_cases(contract_cases["POLARS-003"], sdk, async_sdk, monkeypatch)
 
 
-def test_ordered_batching_against_lean(contract_cases, sdk, monkeypatch):
-    _compare_polars_cases(contract_cases["POLARS-004"], sdk, monkeypatch)
+async def test_ordered_batching_against_lean(contract_cases, sdk, async_sdk, monkeypatch):
+    await _compare_polars_cases(contract_cases["POLARS-004"], sdk, async_sdk, monkeypatch)
 
 
-def test_failures_against_lean(contract_cases, sdk, monkeypatch):
-    _compare_polars_cases(contract_cases["POLARS-005"], sdk, monkeypatch)
+async def test_failures_against_lean(contract_cases, sdk, async_sdk, monkeypatch):
+    await _compare_polars_cases(contract_cases["POLARS-005"], sdk, async_sdk, monkeypatch)
 
 
 def test_namespace_registration_against_lean(contract_cases):
     for case in contract_cases["POLARS-006"]:
-        occupied = "dataframe" if case["dataFrameTaken"] else "lazyframe" if case["lazyFrameTaken"] else "neither"
-        assert _namespace_observation(occupied) == case["expected"], case["id"]
+        assert _namespace_observation(case["taken"]) == case["expected"], case["id"]
+
+
+@pytest.mark.parametrize("limit,error", [(True, TypeError), (1.5, TypeError), (0, ValueError), (-1, ValueError)])
+async def test_async_concurrency_validation_precedes_lazy_collect(async_sdk, monkeypatch, limit, error):
+    source = pl.DataFrame({"text": [None]}).lazy()
+    collect = Mock(side_effect=AssertionError("unexpected collect"))
+    monkeypatch.setattr(pl.LazyFrame, "collect", collect)
+    for operation in ("responses", "task", "embeddings"):
+        with pytest.raises(error, match="max_concurrency"):
+            await _call(source, operation, asynchronous=True, max_concurrency=limit)
+    collect.assert_not_called()
+    async_sdk.responses.parse.assert_not_called()
+    async_sdk.embeddings.create.assert_not_called()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_async_lazy_collect_runs_once_off_loop_before_inference(async_sdk, monkeypatch, cancel):
+    source = (
+        pl.DataFrame({"text": ["b", "filtered", None, "a", "b"], "keep": [True, False, True, True, True]})
+        .lazy()
+        .filter(pl.col("keep"))
+        .select("text")
+    )
+    source.explain()
+    assert source.collect_schema().names() == ["text"]
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    started, finished = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    collect = pl.LazyFrame.collect
+    visits = []
+
+    def blocked_collect(plan, *args, **kwargs):
+        if plan is not source:
+            return collect(plan, *args, **kwargs)
+        visits.append(threading.get_ident())
+        assert visits[-1] != loop_thread
+        loop.call_soon_threadsafe(started.set)
+        try:
+            if not release.wait(5):
+                raise TimeoutError("collect was not released")
+            return collect(plan, *args, **kwargs)
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    monkeypatch.setattr(pl.LazyFrame, "collect", blocked_collect)
+    async with asyncio.timeout(5):
+        pending = asyncio.create_task(source.aio.collect_responses("text", "echo", output="out", batch_size=1))
+        try:
+            await started.wait()
+            async_sdk.responses.parse.assert_not_called()
+            if cancel:
+                pending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending
+                assert not finished.is_set()
+                release.set()
+                await finished.wait()
+                async_sdk.responses.parse.assert_not_called()
+            else:
+                release.set()
+                result = await pending
+                assert result.to_dict(as_series=False) == {"text": ["b", None, "a", "b"], "out": ["B", None, "A", "B"]}
+                assert _sent(async_sdk, "responses") == [["b"], ["a"]]
+            assert len(visits) == 1
+        finally:
+            release.set()
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+
+
+async def _observe_dispatch(case, monkeypatch):
+    operation = case["operation"]
+    mode, limit = case["mode"], case["limit"]
+    inputs = case["inputs"]
+    frame = pl.DataFrame({"tag": range(len(inputs)), "text": inputs})
+    source = frame.lazy() if case["deferred"] else frame
+    ready = asyncio.Event()
+    keys = [key for key in dict.fromkeys(inputs) if key is not None]
+    started = {key: asyncio.Event() for key in keys}
+    release = {key: asyncio.Event() for key in keys}
+    finished = {key: asyncio.Event() for key in keys}
+    sent, completed, caches = [], [], []
+    active, workers = set(), set()
+
+    async def transport(request):
+        body = json.loads(request.content)
+        if operation == "embeddings":
+            assert request.url.path == "/v1/embeddings"
+            (key,) = body["input"]
+            reply = {"data": [{"index": 0, "embedding": [ord(key[0]), len(key)]}]}
+        else:
+            assert request.url.path == "/v1/responses"
+            (message,) = json.loads(body["input"])["user_messages"]
+            key = message["body"]
+            text = json.dumps({"assistant_messages": [{"id": message["id"], "body": key.upper()}]})
+            reply = {
+                "id": "test-response",
+                "object": "response",
+                "created_at": 0,
+                "model": body["model"],
+                "output": [
+                    {
+                        "id": "test-message",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": text, "annotations": []}],
+                    }
+                ],
+            }
+        assert not started[key].is_set()
+        workers.add(asyncio.current_task())
+        sent.append([key])
+        active.add(key)
+        assert len(active) <= limit
+        started[key].set()
+        if len(active) == limit:
+            ready.set()
+        try:
+            await release[key].wait()
+            if mode == "failure" and key == "b":
+                return httpx.Response(500, json={"error": {"message": "provider failed"}})
+            completed.append(key)
+            return httpx.Response(200, json=reply)
+        finally:
+            active.remove(key)
+            finished[key].set()
+
+    aclose = AsyncBatchCache.aclose
+
+    async def track_close(cache):
+        assert not active and all(worker.done() for worker in workers)
+        assert not cache._inflight and cache._active_calls == 0
+        await aclose(cache)
+        assert not len(cache.cache)
+        caches.append(cache)
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(transport))
+    async with (
+        AsyncOpenAI(api_key="test", base_url="https://example.invalid/v1", max_retries=0, http_client=http) as client,
+        asyncio.timeout(5) as deadline,
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(AsyncBatchCache, "aclose", track_close)
+            openaivec.set_async_client(client)
+            pending = asyncio.create_task(
+                _call(source, operation, asynchronous=True, batch_size=1, max_concurrency=limit, show_progress=False)
+            )
+            try:
+                await ready.wait()
+                blocked = sent.copy()
+                if mode == "cancel":
+                    pending.cancel()
+                elif mode == "failure":
+                    release["b"].set()
+                else:
+                    for key in case["order"]:
+                        await started[key].wait()
+                        release[key].set()
+                        await finished[key].wait()
+                try:
+                    result = await pending
+                except asyncio.CancelledError:
+                    assert mode == "cancel" and not deadline.expired()
+                    observation = {"error": "cancelled"}
+                except InternalServerError:
+                    assert mode == "failure"
+                    observation = {"error": "transport"}
+                else:
+                    assert mode == "success"
+                    dtype = pl.List(pl.Float32) if operation == "embeddings" else pl.String
+                    assert result["out"].dtype == dtype
+                    observation = {"columns": result.columns, "rows": [list(row) for row in result.rows()]}
+                assert len(caches) == 1
+                assert not client.is_closed()
+                assert frame.columns == ["tag", "text"]
+                return {
+                    "blocked": blocked,
+                    "sent": sent,
+                    "completed": completed,
+                    "active": len(active),
+                    "result": observation,
+                }
+            finally:
+                for gate in release.values():
+                    gate.set()
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    "operation,mode,deferred",
+    [("responses", "success", False), ("task", "failure", True), ("embeddings", "cancel", False)],
+)
+async def test_async_dispatch_restores_order_and_stops_queued_work(sdk, monkeypatch, operation, mode, deferred):
+    actual = await _observe_dispatch(
+        {
+            "operation": operation,
+            "mode": mode,
+            "deferred": deferred,
+            "limit": 2,
+            "inputs": ["b", None, "a", "b", "c"],
+            "order": ["a", "c", "b"],
+        },
+        monkeypatch,
+    )
+    assert actual["blocked"] == [["b"], ["a"]]
+    assert actual["active"] == 0
+    if mode == "success":
+        assert actual["sent"] == [["b"], ["a"], ["c"]]
+        assert actual["completed"] == ["a", "c", "b"]
+        assert [row[-1] for row in actual["result"]["rows"]] == ["B", None, "A", "B", "C"]
+    else:
+        assert actual["sent"] == [["b"], ["a"]]
+        assert actual["completed"] == []
+        assert actual["result"] == {"error": "cancelled" if mode == "cancel" else "transport"}
+
+
+async def test_async_dispatch_against_lean(contract_cases, sdk, monkeypatch):
+    for case in contract_cases["POLARS-007"]:
+        actual = await _observe_dispatch(case, monkeypatch)
+        assert actual == case["expected"], case["id"]
