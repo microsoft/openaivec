@@ -72,6 +72,22 @@ class AsyncOpenAIVecSeriesAccessor:
         Note:
             This is an asynchronous method and must be awaited.
         """
+        return await self._responses_with_cache(
+            instructions, cache, response_format, multimodal, max_validation_retries, retry_policy, api_kwargs
+        )
+
+    async def _responses_with_cache(
+        self,
+        instructions: str,
+        cache: AsyncBatchCache[str, ResponseFormat | None],
+        response_format: type[ResponseFormat],
+        multimodal: bool,
+        max_validation_retries: int,
+        retry_policy: RetryPolicy | None,
+        api_kwargs: dict,
+        *,
+        scoped: bool = False,
+    ) -> pd.Series:
         client: AsyncBatchResponses = AsyncBatchResponses(
             client=CONTAINER.resolve(AsyncOpenAI),
             model_name=CONTAINER.resolve(ResponsesModelName).value,
@@ -84,7 +100,8 @@ class AsyncOpenAIVecSeriesAccessor:
             multimodal=multimodal,
         )
 
-        results = await client.parse(self._obj.tolist())
+        inputs = self._obj.tolist()
+        results = await client._parse(inputs, scoped=True) if scoped else await client.parse(inputs)
         return pd.Series(results, index=self._obj.index, name=self._obj.name)
 
     async def responses(
@@ -491,14 +508,15 @@ class AsyncOpenAIVecSeriesAccessor:
         else:
             resolved_response_format = response_format
 
-        return await self.responses_with_cache(
+        return await self._responses_with_cache(
             instructions=schema.inference_prompt if schema else instructions,
             cache=cache,
             response_format=resolved_response_format,
             multimodal=multimodal,
             max_validation_retries=max_validation_retries,
             retry_policy=retry_policy,
-            **api_kwargs,
+            api_kwargs=api_kwargs,
+            scoped=True,
         )
 
     async def infer_schema(

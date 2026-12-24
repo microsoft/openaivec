@@ -54,9 +54,16 @@ rows sharing an index label keep their values.
 For explicitly managed `responses_with_cache`, `task_with_cache`, or
 `parse_with_cache` calls, include `None` in the cache's value type: a response
 without a parsed result is cached as `None` by both sync and async accessors.
-Reuse an explicitly managed cache for the same operation configuration and clear
-it when finished. The input text or serialized row is a cache key, so separate
-caches are needed for requests with different instructions, models, or options.
+`parse_with_cache` scopes both cached results and in-flight work to the resolved
+schema, effective extraction instructions, Responses model name and multimodal
+mode. Old unscoped entries are not reused. Equivalent inference results share
+extraction work; inference itself may still run. With a DuckDB cache, generated
+models from schema inference can be reused after reopening the database.
+Custom explicit Pydantic models must be picklable for DuckDB persistence; use an
+importable model or an in-memory cache for a local model. Use separate caches if
+you change the provider, request options, or custom model validation code.
+For `responses_with_cache` and `task_with_cache`, reuse a cache only with the
+same operation configuration. Clear explicitly managed caches when finished.
 
 ## Configuration
 

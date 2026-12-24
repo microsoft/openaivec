@@ -1,9 +1,11 @@
 import asyncio
 import json
+from bisect import bisect_right
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from logging import Logger, getLogger
-from typing import Any, Generic, cast
+from typing import Any, Generic, TypeVar, cast
 
 import tiktoken
 from openai import AsyncOpenAI, OpenAI
@@ -12,7 +14,7 @@ from openai.types.responses import Response as OAIResponse
 from openai.types.responses.response_input_param import ResponseInputParam
 from pydantic import BaseModel, ValidationError
 
-from openaivec._cache import AsyncBatchCache, BatchCache
+from openaivec._cache import AsyncBatchCache, BatchCache, DuckDBCacheBackend
 from openaivec._cache.proxy import DEFAULT_MANAGED_CACHE_SIZE, _is_cleanup_failure
 from openaivec._log import observe
 from openaivec._model import PreparedTask, ResponseFormat
@@ -25,6 +27,7 @@ from openaivec._multimodal import (
 )
 from openaivec._payload import _for_call
 from openaivec._retry import RetryPolicy, call_with_retry, call_with_retry_async, retry_deadline
+from openaivec._schema.cache import _parse_scope, _restore_parse_types
 
 __all__ = [
     "AsyncBatchResponses",
@@ -35,6 +38,9 @@ __all__ = [
 _LOGGER: Logger = getLogger(__name__)
 _MAX_VALIDATION_FEEDBACK_ITEMS = 8
 _LITERAL_INPUT_PREFIX = "\0text:"
+_TEXT_ENVELOPE_PREFIX = '{"user_messages":['
+_TEXT_ENVELOPE_SUFFIX = "]}"
+_Mapped = TypeVar("_Mapped")
 
 
 @dataclass(frozen=True)
@@ -69,6 +75,36 @@ class ResponseLimits:
                 raise ValueError(f"{name} must be {'>= 0' if name == 'validation_feedback_tokens' else '> 0'}")
 
 
+def _response_encoding(model_name: str, limits: ResponseLimits) -> tiktoken.Encoding:
+    if limits.encoding_name is not None:
+        return tiktoken.get_encoding(limits.encoding_name)
+    try:
+        return tiktoken.encoding_for_model(model_name)
+    except KeyError:
+        return tiktoken.get_encoding("o200k_base")
+
+
+def _fixed_response_tokens(
+    encoding: tiktoken.Encoding,
+    instructions: str,
+    response_model: type[BaseModel],
+    feedback_reserve: int = 0,
+) -> int:
+    schema = json.dumps(response_model.model_json_schema(), separators=(",", ":"))
+    return len(encoding.encode_ordinary(schema)) + len(encoding.encode_ordinary(instructions)) + 32 + feedback_reserve
+
+
+def _output_cap(api_kwargs: dict[str, Any]) -> int:
+    output_cap = api_kwargs.get("max_output_tokens", 0)
+    if (
+        not isinstance(output_cap, int)
+        or isinstance(output_cap, bool)
+        or ("max_output_tokens" in api_kwargs and output_cap < 1)
+    ):
+        raise ValueError("max_output_tokens must be a positive integer")
+    return output_cap
+
+
 def _plan_response_batches(
     messages: list["Message[str]"],
     model_name: str,
@@ -78,13 +114,7 @@ def _plan_response_batches(
     max_validation_retries: int,
     api_kwargs: dict[str, Any],
 ) -> list[list["Message[str]"]]:
-    if limits.encoding_name is not None:
-        encoding = tiktoken.get_encoding(limits.encoding_name)
-    else:
-        try:
-            encoding = tiktoken.encoding_for_model(model_name)
-        except KeyError:
-            encoding = tiktoken.get_encoding("o200k_base")
+    encoding = _response_encoding(model_name, limits)
 
     class MessageT(BaseModel):
         id: int
@@ -93,59 +123,83 @@ def _plan_response_batches(
     class ResponseT(BaseModel):
         assistant_messages: list[MessageT]
 
-    def count(text: str) -> int:
-        return len(encoding.encode_ordinary(text))
-
-    schema_tokens = count(json.dumps(ResponseT.model_json_schema(), separators=(",", ":")))
-    fixed_tokens = count(instructions) + schema_tokens
-    if max_validation_retries:
-        fixed_tokens += limits.validation_feedback_tokens
-    # Allow for request framing and message roles not included in the JSON envelope.
-    fixed_tokens += 32
-    output_cap = api_kwargs.get("max_output_tokens", 0)
-    if (
-        not isinstance(output_cap, int)
-        or isinstance(output_cap, bool)
-        or ("max_output_tokens" in api_kwargs and output_cap < 1)
-    ):
-        raise ValueError("max_output_tokens must be a positive integer")
-
-    def cost(batch: list[Message[str]]) -> int:
-        envelope = Request(user_messages=batch).model_dump(mode="json")
-        input_tokens = count(json.dumps(envelope, ensure_ascii=False, separators=(",", ":")))
-        output_tokens = max(output_cap, limits.expected_output_tokens_per_item * len(batch))
-        return fixed_tokens + input_tokens + output_tokens
+    cap = _output_cap(api_kwargs)
+    reserve = limits.validation_feedback_tokens if max_validation_retries else 0
+    available = limits.max_request_tokens - _fixed_response_tokens(encoding, instructions, ResponseT, reserve)
+    rows: list[str] = []
+    row_costs = [0]
+    frame_cost = len(encoding.encode_ordinary(_TEXT_ENVELOPE_PREFIX + _TEXT_ENVELOPE_SUFFIX))
+    single_output = max(cap, limits.expected_output_tokens_per_item)
+    for message in messages:
+        row = message.model_dump_json()
+        single = len(encoding.encode_ordinary(_TEXT_ENVELOPE_PREFIX + row + _TEXT_ENVELOPE_SUFFIX))
+        if single + single_output > available:
+            required = limits.max_request_tokens - available + single + single_output
+            raise ValueError(
+                f"Response input ID {message.id} exceeds the {limits.max_request_tokens}-token request "
+                f"budget (estimated {required} tokens including instructions, schema and output)"
+            )
+        rows.append(row)
+        row_costs.append(row_costs[-1] + max(0, single - frame_cost + 1))
 
     batches: list[list[Message[str]]] = []
-    batch: list[Message[str]] = []
-    for message in messages:
-        candidate = [*batch, message]
-        if batch and (len(candidate) > limits.max_inputs or cost(candidate) > limits.max_request_tokens):
-            batches.append(batch)
-            batch = []
-            candidate = [message]
-        required = cost(candidate)
-        if required > limits.max_request_tokens:
-            raise ValueError(
-                f"Response input ID {message.id} exceeds the {limits.max_request_tokens}-token request budget "
-                f"(estimated {required} tokens including instructions, schema and output)"
-            )
-        batch = candidate
-    if batch:
-        batches.append(batch)
+    start = 0
+    while start < len(rows):
+        stop = min(start + limits.max_inputs, len(rows))
+
+        def output(end: int) -> int:
+            return max(cap, limits.expected_output_tokens_per_item * (end - start))
+
+        def fits(end: int) -> bool:
+            if end == start + 1:
+                return True  # Checked while serializing the rows.
+            envelope = _TEXT_ENVELOPE_PREFIX + ",".join(rows[start:end]) + _TEXT_ENVELOPE_SUFFIX
+            return len(encoding.encode_ordinary(envelope)) + output(end) <= available
+
+        def approximate(end: int) -> int:
+            return row_costs[end] - row_costs[start] + frame_cost - 1 + output(end)
+
+        # BPE merges across JSON punctuation; only an exact check can accept a batch.
+        guess = max(start + 1, start + bisect_right(range(start + 1, stop + 1), available, key=approximate))
+        low, high = start + 1, guess
+        if fits(guess):
+            low, high = guess, stop + 1
+            stride = 1
+            while low < stop:
+                probe = min(guess + stride, stop)
+                if not fits(probe):
+                    high = probe
+                    break
+                low = probe
+                stride *= 2
+        while high - low > 1:
+            probe = (high + low) // 2
+            if fits(probe):
+                low = probe
+            else:
+                high = probe
+
+        batches.append(messages[start:low])
+        start = low
     return batches
 
 
 def _ensure_retry_fits_budget(
-    messages: list["Message[str]"],
+    input_json: str,
+    items: int,
     model_name: str,
     instructions: str,
-    response_format: type,
+    response_model: type[BaseModel],
     limits: ResponseLimits,
     api_kwargs: dict[str, Any],
 ) -> None:
-    planned = _plan_response_batches(messages, model_name, instructions, response_format, limits, 0, api_kwargs)
-    if len(planned) != 1:
+    encoding = _response_encoding(model_name, limits)
+    required = (
+        _fixed_response_tokens(encoding, instructions, response_model)
+        + len(encoding.encode_ordinary(input_json))
+        + max(_output_cap(api_kwargs), limits.expected_output_tokens_per_item * items)
+    )
+    if not 0 < items <= limits.max_inputs or required > limits.max_request_tokens:
         raise ValueError("Validation feedback exceeds the configured response token budget")
 
 
@@ -278,6 +332,15 @@ def _ensure_files_unchanged(keys: list[str]) -> None:
             raise ValueError(f"File changed during Responses request: {path}")
 
 
+def _scope_inputs(
+    keys: list[str], scope: str, mapper: Callable[[list[str]], _Mapped]
+) -> tuple[list[str], Callable[[list[str]], _Mapped]]:
+    def scoped_mapper(owned: list[str]) -> _Mapped:
+        return mapper([key[len(scope) :] for key in owned])
+
+    return [scope + key for key in keys], scoped_mapper
+
+
 def _vectorize_system_message(system_message: str) -> str:
     """Build a system prompt that instructs the model to work on batched inputs.
 
@@ -394,21 +457,21 @@ class BatchResponses(Generic[ResponseFormat]):
         * ``_request_llm`` – issues OpenAI API calls and retries with validation feedback when needed.
     """
 
-    client: OpenAI
+    client: OpenAI = field(repr=False)
     model_name: str  # For Azure: deployment name, for OpenAI: model name
-    system_message: str
+    system_message: str = field(repr=False)
     # Omitting the format selects text responses.
-    response_format: type[ResponseFormat] = str  # ty: ignore[invalid-assignment]
+    response_format: type[ResponseFormat] = field(default=str, repr=False)  # ty: ignore[invalid-assignment]
     cache: BatchCache[str, ResponseFormat | None] = field(
-        default_factory=lambda: BatchCache(batch_size=None, max_cache_size=DEFAULT_MANAGED_CACHE_SIZE)
+        default_factory=lambda: BatchCache(batch_size=None, max_cache_size=DEFAULT_MANAGED_CACHE_SIZE),
+        repr=False,
     )
-    api_kwargs: dict[str, Any] = field(default_factory=dict)
+    api_kwargs: dict[str, Any] = field(default_factory=dict, repr=False)
     max_validation_retries: int = 3
     multimodal: bool = False
-    retry_policy: RetryPolicy | None = None
+    retry_policy: RetryPolicy | None = field(default=None, repr=False)
     limits: ResponseLimits = field(default_factory=ResponseLimits)
-    _vectorized_system_message: str = field(init=False)
-    _model_json_schema: dict = field(init=False)
+    _vectorized_system_message: str = field(init=False, repr=False, compare=False)
 
     @classmethod
     def of(
@@ -546,10 +609,11 @@ class BatchResponses(Generic[ResponseFormat]):
         for attempt in range(self.max_validation_retries + 1):
             if attempt:
                 _ensure_retry_fits_budget(
-                    user_messages,
+                    input_json,
+                    len(user_messages),
                     self.model_name,
                     instructions,
-                    self.response_format,
+                    ResponseT,
                     self.limits,
                     self.api_kwargs,
                 )
@@ -652,7 +716,7 @@ class BatchResponses(Generic[ResponseFormat]):
             list[ResponseFormat | None]: Responses aligned to *user_messages*.
         """
         if not self.multimodal:
-            messages: list[Message[str]] = [Message(id=i, body=m) for i, m in enumerate(user_messages)]
+            messages = [Message[str](id=i, body=m) for i, m in enumerate(user_messages)]
             return self._predict_text(messages)
 
         text, media = _partition_inputs(user_messages)
@@ -702,9 +766,23 @@ class BatchResponses(Generic[ResponseFormat]):
             list[ResponseFormat | None]: Assistant responses aligned to ``inputs``.
                 An absent parsed result is returned as ``None`` and cached.
         """
+        return self._parse(inputs, scoped=False)
+
+    def _parse(self, inputs: list[str], *, scoped: bool) -> list[ResponseFormat | None]:
         bound = _for_call(self, responses=True)
         keys = [_cache_key_for_input(value, multimodal=self.multimodal) for value in inputs]
-        results = self.cache.map(keys, bound._predict_chunk)
+        if scoped:
+            scope = _parse_scope(
+                self.response_format,
+                self._vectorized_system_message,
+                self.model_name,
+                multimodal=self.multimodal,
+                persistent=isinstance(self.cache.cache, DuckDBCacheBackend),
+            )
+            scoped_keys, mapper = _scope_inputs(keys, scope, bound._predict_chunk)
+            results = _restore_parse_types(self.response_format, self.cache.map(scoped_keys, mapper))
+        else:
+            results = self.cache.map(keys, bound._predict_chunk)
         if self.multimodal:
             _ensure_files_unchanged(keys)
         return results
@@ -762,25 +840,25 @@ class AsyncBatchResponses(Generic[ResponseFormat]):
         retry_policy (RetryPolicy | None): Transport limits. ``None`` preserves SDK retries.
     """
 
-    client: AsyncOpenAI
+    client: AsyncOpenAI = field(repr=False)
     model_name: str  # For Azure: deployment name, for OpenAI: model name
-    system_message: str
+    system_message: str = field(repr=False)
     # Omitting the format selects text responses.
-    response_format: type[ResponseFormat] = str  # ty: ignore[invalid-assignment]
+    response_format: type[ResponseFormat] = field(default=str, repr=False)  # ty: ignore[invalid-assignment]
     cache: AsyncBatchCache[str, ResponseFormat | None] = field(
         default_factory=lambda: AsyncBatchCache(
             batch_size=None,
             max_concurrency=8,
             max_cache_size=DEFAULT_MANAGED_CACHE_SIZE,
-        )
+        ),
+        repr=False,
     )
-    api_kwargs: dict[str, Any] = field(default_factory=dict)
+    api_kwargs: dict[str, Any] = field(default_factory=dict, repr=False)
     max_validation_retries: int = 3
     multimodal: bool = False
-    retry_policy: RetryPolicy | None = None
+    retry_policy: RetryPolicy | None = field(default=None, repr=False)
     limits: ResponseLimits = field(default_factory=ResponseLimits)
-    _vectorized_system_message: str = field(init=False)
-    _model_json_schema: dict = field(init=False)
+    _vectorized_system_message: str = field(init=False, repr=False, compare=False)
     _request_semaphore: asyncio.Semaphore = field(init=False, repr=False, compare=False)
 
     @classmethod
@@ -930,11 +1008,13 @@ class AsyncBatchResponses(Generic[ResponseFormat]):
         deadline = retry_deadline(self.retry_policy)
         for attempt in range(self.max_validation_retries + 1):
             if attempt:
-                _ensure_retry_fits_budget(
-                    user_messages,
+                await asyncio.to_thread(
+                    _ensure_retry_fits_budget,
+                    input_json,
+                    len(user_messages),
                     self.model_name,
                     instructions,
-                    self.response_format,
+                    ResponseT,
                     self.limits,
                     self.api_kwargs,
                 )
@@ -1042,7 +1122,7 @@ class AsyncBatchResponses(Generic[ResponseFormat]):
             list[ResponseFormat | None]: Responses aligned to *user_messages*.
         """
         if not self.multimodal:
-            messages: list[Message[str]] = [Message(id=i, body=m) for i, m in enumerate(user_messages)]
+            messages = [Message[str](id=i, body=m) for i, m in enumerate(user_messages)]
             return await self._predict_text(messages)
 
         text, media = _partition_inputs(user_messages)
@@ -1093,7 +1173,8 @@ class AsyncBatchResponses(Generic[ResponseFormat]):
         return results
 
     async def _predict_text(self, messages: list[Message[str]]) -> list[ResponseFormat | None]:
-        batches = _plan_response_batches(
+        batches = await asyncio.to_thread(
+            _plan_response_batches,
             messages,
             self.model_name,
             self._vectorized_system_message,
@@ -1121,9 +1202,23 @@ class AsyncBatchResponses(Generic[ResponseFormat]):
             list[ResponseFormat | None]: Assistant responses aligned to ``inputs``.
                 An absent parsed result is returned as ``None`` and cached.
         """
+        return await self._parse(inputs, scoped=False)
+
+    async def _parse(self, inputs: list[str], *, scoped: bool) -> list[ResponseFormat | None]:
         bound = _for_call(self, responses=True)
         keys = [_cache_key_for_input(value, multimodal=self.multimodal) for value in inputs]
-        results = await self.cache.map(keys, bound._predict_chunk)
+        if scoped:
+            scope = _parse_scope(
+                self.response_format,
+                self._vectorized_system_message,
+                self.model_name,
+                multimodal=self.multimodal,
+                persistent=isinstance(self.cache.cache, DuckDBCacheBackend),
+            )
+            scoped_keys, mapper = _scope_inputs(keys, scope, bound._predict_chunk)
+            results = _restore_parse_types(self.response_format, await self.cache.map(scoped_keys, mapper))
+        else:
+            results = await self.cache.map(keys, bound._predict_chunk)
         if self.multimodal:
             _ensure_files_unchanged(keys)
         return results
