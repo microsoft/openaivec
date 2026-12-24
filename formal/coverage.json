@@ -124,8 +124,10 @@
     "evidence": [
       "tests/pandas_ext",
       "tests/pandas_ext/test_arrow.py",
+      "tests/pandas_ext/test_dataframe_sync.py",
       "tests/pandas_ext/test_parse_cache.py",
-      "tests/core/test_integrations_conformance.py"
+      "tests/core/test_integrations_conformance.py",
+      "tests/test_spark.py"
     ]
   },
   {

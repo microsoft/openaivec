@@ -36,6 +36,18 @@ def test_similarity_udf_offline_delegates_vector_validation_and_math():
     assert udf.func(floats, floats).tolist() == pytest.approx([1.0])
     with pytest.raises(ValueError, match="dimension"):
         udf.func(pd.Series([[1]]), pd.Series([[1, 1]]))
+    with pytest.raises(TypeError):
+        udf.func(pd.Series(["invalid"], dtype=object), floats)
+
+
+@pytest.mark.spark
+def test_similarity_udf(spark_session):
+    spark_session.udf.register("similarity", similarity_udf())
+    vectors = spark_session.createDataFrame([([0.1, 0.2, 0.3],), ([0.4, 0.5, 0.6],), ([0.7, 0.8, 0.9],)], ["vector"])
+
+    scores = vectors.selectExpr("similarity(vector, vector) AS score").collect()
+
+    assert [row.score for row in scores] == pytest.approx([1.0, 1.0, 1.0])
 
 
 def test_embedding_udf_retains_float32_array_schema():
@@ -222,28 +234,6 @@ class TestSparkUDFs:
         result_df = self.spark.sql(
             """
             SELECT sentence, count_tokens(sentence) as token_count from sentences
-            """
-        )
-        df_pandas = result_df.toPandas()
-        assert df_pandas.shape == (3, 2)
-
-    def test_similarity_udf(self):
-        """Test similarity_udf functionality."""
-        self.spark.udf.register("similarity", similarity_udf())
-
-        df = self.spark.createDataFrame(
-            [
-                (1, [0.1, 0.2, 0.3]),
-                (2, [0.4, 0.5, 0.6]),
-                (3, [0.7, 0.8, 0.9]),
-            ],
-            ["id", "vector"],
-        )
-        df.createOrReplaceTempView("vectors")
-        result_df = self.spark.sql(
-            """
-            SELECT id, similarity(vector, vector) as similarity_score
-            FROM vectors
             """
         )
         df_pandas = result_df.toPandas()

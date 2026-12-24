@@ -12,9 +12,11 @@ For [#298](https://github.com/microsoft/openaivec/issues/298), pandas computes
 cosine similarity for corresponding rows and preserves the pandas index. Arrow
 fixed-size lists, Arrow variable-length lists, and ordinary vector columns have
 the same row-boundary rules. Both columns must be rectangular with a common
-dimension. A dimension mismatch raises `ValueError` before arithmetic; a scalar
-or a matrix in place of a vector cannot supply a row. Integer coordinates use
-floating-point arithmetic before multiplication. For example, `[100, 100]`
+dimension. A dimension mismatch or a numeric row that is not one-dimensional
+raises `ValueError` before arithmetic. A nonnumeric or null row or coordinate
+raises `TypeError`; a string in place of a row is a type error, not a dimension
+mismatch. Integer coordinates use floating-point arithmetic before
+multiplication. For example, `[100, 100]`
 stored as `int8` compared with itself gives approximately `1`; `[1]` compared
 with `[1, 1]` is rejected. Two empty columns give an empty result. Zero norm
 produces `NaN`. Spark calls the same calculation and retains its `FloatType`
@@ -48,7 +50,9 @@ contiguous storage for each provider batch in the cache are unchanged.
 The Lean model computes exact integer moments for COSINE, proving shape
 acceptance, row count, and zero-vector behavior. The pandas comparison applies
 floating-point normalization to those moments; it does not prove a rounding
-bound for arbitrary floating-point inputs.
+bound for arbitrary floating-point inputs. Offline pandas and Spark tests
+separately check that nonnumeric rows are rejected with `TypeError`, outside
+the integer model.
 
 The SPARK_NUMERIC model checks signed 64-bit integer bounds and null handling,
 and maps optional integers and arrays of doubles. Finite-value precision is verified through
@@ -82,6 +86,7 @@ checked in Python rather than inferred from the model.
 | NR-16 | provider batch | Group of unique embeddings returned by one provider request. Its cache rows remain views into one contiguous buffer. | EMBEDDING_RESULTS; `_as_float32_rows` |
 | NR-17 | Spark worker | Python process that validates the structured output and serializes the declared fields to Arrow for Spark. | SPARK_NUMERIC; `responses_udf` |
 | NR-18 | float32 embedding | Embedding vector with 32-bit floating-point coordinates; in Spark its elements have `FloatType`. This does not describe the precision of structured output fields. | COSINE, SPARK_NUMERIC, EMBEDDING_RESULTS; `_as_float32_rows`, `embeddings_udf` |
+| NR-19 | null vector input | An absent vector row or coordinate, such as Python `None` or an Arrow null. It is rejected, unlike a present vector with zero norm. | COSINE; `_embedding_series_to_matrix` |
 
 Code spellings, issue titles, storage type names (`int8`, `float32`) and API
 names are fixed literals. Plurals and compound phrases such as "zero-vector
