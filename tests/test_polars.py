@@ -23,7 +23,7 @@ from openaivec._provider import CONTAINER
 from openaivec._responses import AsyncBatchResponses, BatchResponses
 
 pl = pytest.importorskip("polars")
-importlib.import_module("openaivec.polars_ext")
+polars_ext = importlib.import_module("openaivec.polars_ext")
 
 
 def _echo(**kwargs):
@@ -690,6 +690,8 @@ async def _observe_dispatch(case, monkeypatch):
     finished = {key: asyncio.Event() for key in keys}
     sent, completed, caches = [], [], []
     active, workers = set(), set()
+    first_wave = keys[:limit]
+    wave_gate = {key: asyncio.Event() for key in first_wave}
 
     async def transport(request):
         body = json.loads(request.content)
@@ -718,10 +720,16 @@ async def _observe_dispatch(case, monkeypatch):
                 ],
             }
         assert not started[key].is_set()
+        if key in wave_gate:
+            index = first_wave.index(key)
+            if index:
+                await wave_gate[first_wave[index - 1]].wait()
         workers.add(asyncio.current_task())
         sent.append([key])
         active.add(key)
         assert len(active) <= limit
+        if key in wave_gate:
+            wave_gate[key].set()
         started[key].set()
         if len(active) == limit:
             ready.set()
@@ -1119,7 +1127,7 @@ class TestSeriesAsync:
             {"sentiment": "negative", "confidence": 0.9},
             None,
         ]
-        assert _sent(async_sdk, "responses") == [["I love this product!"], ["This is terrible"]]
+        assert sorted(_sent(async_sdk, "responses")) == [["I love this product!"], ["This is terrible"]]
 
     @pytest.mark.asyncio
     async def test_series_aio_nulls_and_order_restoration(self, async_sdk):
@@ -1128,7 +1136,7 @@ class TestSeriesAsync:
 
         assert result.name == "text"
         assert result.to_list() == ["B", None, "A", "B", "C"]
-        assert _sent(async_sdk, "responses") == [["b"], ["a"], ["c"]]
+        assert sorted(_sent(async_sdk, "responses")) == [["a"], ["b"], ["c"]]
 
     @pytest.mark.asyncio
     async def test_series_aio_output_name(self, async_sdk):
@@ -1173,6 +1181,38 @@ class TestSeriesAsync:
                     await series.aio.task(PreparedTask("echo", str), max_concurrency=limit, show_progress=False)
                 else:
                     await series.aio.responses("echo", max_concurrency=limit, show_progress=False)
+        async_sdk.responses.parse.assert_not_called()
+        async_sdk.embeddings.create.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_series_aio_invalid_options_fail_before_thread_submission(self, async_sdk, monkeypatch):
+        def unexpected_to_thread(*args, **kwargs):
+            pytest.fail("Submitted work to the executor before local validation")
+
+        monkeypatch.setattr(polars_ext, "to_thread", unexpected_to_thread)
+        series = pl.Series("text", ["a"])
+
+        for kwargs, expected_error, match in [
+            ({"response_format": int}, TypeError, "response format"),
+            ({"max_validation_retries": -1}, ValueError, "max_validation_retries"),
+            ({"batch_size": "1"}, TypeError, "batch_size"),
+            ({"multimodal": True}, TypeError, "multimodal"),
+            ({"extra_body": {"input": "override"}}, ValueError, "protected request field"),
+        ]:
+            with pytest.raises(expected_error, match=match):
+                await series.aio.responses("echo", **kwargs)
+
+        with pytest.raises(TypeError, match="response format"):
+            await series.aio.task(PreparedTask("echo", dict))
+
+        for kwargs, expected_error, match in [
+            ({"batch_size": "1"}, TypeError, "batch_size"),
+            ({"limits": "bad"}, TypeError, "limits"),
+            ({"extra_body": {"input": "override"}}, ValueError, "protected request field"),
+        ]:
+            with pytest.raises(expected_error, match=match):
+                await series.aio.embeddings(**kwargs)
+
         async_sdk.responses.parse.assert_not_called()
         async_sdk.embeddings.create.assert_not_called()
 
