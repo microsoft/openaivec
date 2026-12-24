@@ -419,12 +419,22 @@ class Response(BaseModel, Generic[ResponseFormat]):
     assistant_messages: list[Message[ResponseFormat]]
 
 
+def _wrapper_repr(wrapper_name: str, model_name: str, response_format: object) -> str:
+    format_repr = "<not a type>"
+    if issubclass(type(response_format), type):
+        # Read the stored class name without invoking a custom metaclass.
+        format_repr = str.__repr__(type.__dict__["__name__"].__get__(response_format))
+    return f"{wrapper_name}(model_name={model_name!r}, response_format={format_repr})"
+
+
 @dataclass(frozen=True)
 class BatchResponses(Generic[ResponseFormat]):
     """Stateless façade that turns OpenAI's JSON‑mode API into a batched API.
 
     This wrapper allows you to submit *multiple* user prompts in one JSON‑mode
     request and receive the answers in the original order.
+
+    The representation displays only the wrapper, model, and response format names.
 
     Example:
         ```python
@@ -472,6 +482,9 @@ class BatchResponses(Generic[ResponseFormat]):
     retry_policy: RetryPolicy | None = field(default=None, repr=False)
     limits: ResponseLimits = field(default_factory=ResponseLimits)
     _vectorized_system_message: str = field(init=False, repr=False, compare=False)
+
+    def __repr__(self) -> str:
+        return _wrapper_repr(type(self).__name__, self.model_name, self.response_format)
 
     @classmethod
     def of(
@@ -798,6 +811,8 @@ class AsyncBatchResponses(Generic[ResponseFormat]):
     requests and media items. A slot covers retries and, for a local document,
     upload through deletion. Waiting for a slot precedes the request deadline.
 
+    The representation displays only the wrapper, model, and response format names.
+
     Example:
         ```python
         import asyncio
@@ -860,6 +875,9 @@ class AsyncBatchResponses(Generic[ResponseFormat]):
     limits: ResponseLimits = field(default_factory=ResponseLimits)
     _vectorized_system_message: str = field(init=False, repr=False, compare=False)
     _request_semaphore: asyncio.Semaphore = field(init=False, repr=False, compare=False)
+
+    def __repr__(self) -> str:
+        return _wrapper_repr(type(self).__name__, self.model_name, self.response_format)
 
     @classmethod
     def of(

@@ -35,17 +35,38 @@ def test_wrapper_repr_does_not_access_the_provider(wrapper_type, constructor, re
     client.__repr__ = Mock(side_effect=AssertionError("repr inspected the client"))
     instruction = "confidential instructions"
     options = {"extra_headers": {"Authorization": "confidential option"}}
+    format_kwargs = {} if response_format is str else {"response_format": response_format}
     if constructor == "direct":
-        wrapper = wrapper_type(client, "deployment", instruction, response_format=response_format, api_kwargs=options)
+        wrapper = wrapper_type(client, "deployment", instruction, api_kwargs=options, **format_kwargs)
     elif constructor == "of":
-        wrapper = wrapper_type.of(client, "deployment", instruction, response_format=response_format, **options)
+        wrapper = wrapper_type.of(client, "deployment", instruction, **format_kwargs, **options)
     else:
         wrapper = wrapper_type.of_task(client, "deployment", PreparedTask(instruction, response_format), **options)
 
     rendered = repr(wrapper)
     assert wrapper_type.__name__ in rendered and "deployment" in rendered
+    assert f"response_format={response_format.__name__!r}" in rendered
     assert "confidential" not in rendered
     assert not client.mock_calls
+
+
+@pytest.mark.parametrize("wrapper_type", [BatchResponses, AsyncBatchResponses])
+def test_wrapper_repr_does_not_run_response_format_hooks(wrapper_type, monkeypatch):
+    class FormatType(type(BaseModel)):
+        pass
+
+    class Result(BaseModel, metaclass=FormatType):
+        value: str
+
+    wrapper = wrapper_type(Mock(), "deployment", "Summarize", response_format=Result)
+    unexpected_access = Mock(side_effect=AssertionError("repr invoked the response format metaclass"))
+    with monkeypatch.context() as patch:
+        patch.setattr(FormatType, "__getattribute__", unexpected_access)
+        patch.setattr(FormatType, "__repr__", unexpected_access)
+        rendered = repr(wrapper)
+
+    assert "response_format='Result'" in rendered
+    assert not unexpected_access.mock_calls
 
 
 class TestResponseTokenPlanning:
