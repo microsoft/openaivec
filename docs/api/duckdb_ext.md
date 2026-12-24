@@ -128,9 +128,10 @@ conn.sql("SELECT parse_review_row(to_json(t)) FROM reviews AS t")
 accessor and returns `BIGINT` counts. The AI UDFs and `count_tokens_udf`
 preserve SQL `NULL` input at its original position and send only non-NULL inputs
 to the model or tokenizer. An absent parsed response also produces SQL `NULL`.
-`embeddings_udf` returns `FLOAT[]`. Structured outputs are native DuckDB `STRUCT`
-values. Read fields with `my_udf(text).field_name` or expand a stored `STRUCT`
-column with `parsed.*`.
+`embeddings_udf` returns `FLOAT[]` built from a
+[typed value buffer](embeddings.md#embed-column-001-polars-and-duckdb-output-columns).
+Structured outputs are native DuckDB `STRUCT` values. Read fields with
+`my_udf(text).field_name` or expand a stored `STRUCT` column with `parsed.*`.
 
 ## Similarity search and generated DDL
 

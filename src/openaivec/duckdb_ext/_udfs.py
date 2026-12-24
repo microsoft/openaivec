@@ -8,11 +8,13 @@ import duckdb
 import numpy as np
 import pyarrow as pa
 from duckdb.func import FunctionNullHandling, PythonUDFType
+from numpy.typing import NDArray
 from openai import AsyncOpenAI
 from pydantic import BaseModel
 
 from openaivec._cache import AsyncBatchCache
 from openaivec._cache.proxy import DEFAULT_MANAGED_CACHE_SIZE
+from openaivec._embedding_arrow import _embedding_list_array
 from openaivec._embeddings import AsyncBatchEmbeddings, EmbeddingLimits
 from openaivec._model import EmbeddingsModelName, PreparedTask, ResponseFormat, ResponsesModelName
 from openaivec._provider import CONTAINER
@@ -179,7 +181,7 @@ def embeddings_udf(
     _model_name = model_name or CONTAINER.resolve(EmbeddingsModelName).value
     async_client = CONTAINER.resolve(AsyncOpenAI)
 
-    cache: AsyncBatchCache[str, np.ndarray] = AsyncBatchCache(
+    cache: AsyncBatchCache[str, NDArray[np.float32]] = AsyncBatchCache(
         batch_size=batch_size,
         max_concurrency=max_concurrency,
         max_cache_size=DEFAULT_MANAGED_CACHE_SIZE,
@@ -196,19 +198,9 @@ def embeddings_udf(
 
     def _batch_udf(arrow_batch: pa.Array) -> pa.Array:
         texts = arrow_batch.to_pylist()
-        non_null_indices = [i for i, t in enumerate(texts) if t is not None]
-        non_null_texts = [texts[i] for i in non_null_indices]
-
-        if not non_null_texts:
-            return pa.array([None] * len(texts))
-
-        results = run_async(batch_client.create(non_null_texts))
-
-        out: list[list[float] | None] = [None] * len(texts)
-        for idx, vec in zip(non_null_indices, results):
-            out[idx] = vec.tolist()
-
-        return pa.array(out, type=pa.list_(pa.float32()))
+        non_null_texts = [text for text in texts if text is not None]
+        results = run_async(batch_client.create(non_null_texts)) if non_null_texts else []
+        return _embedding_list_array(texts, results, large_offsets=False)
 
     conn.create_function(
         name, _batch_udf, [duckdb.sqltype("VARCHAR")], duckdb.list_type("FLOAT"), type=PythonUDFType.ARROW

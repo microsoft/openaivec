@@ -267,6 +267,20 @@ private def checkCheckpoint : CommandElabM (Array Name) := do
         remaining work (rows ++ (remaining work rows).map fun id => (id, result id)) = []))
   ]
 
+open OpenAIVec.Integrations.EmbeddingColumns in
+private def checkEmbeddingColumns : CommandElabM (Array Name) := do
+  let pin := Required.checkTheorem `OpenAIVec.Integrations
+  return #[
+    ← pin `OpenAIVec.Integrations.EmbeddingColumns.read_packFrom
+      (← `(∀ {Value : Type} (rows : List (Option (List Value))) (start : Nat),
+        let layout := packFrom start rows
+        readFrom start layout.values layout.ends layout.valid = rows)),
+    ← pin `OpenAIVec.Integrations.EmbeddingColumns.row_ends_in_buffer
+      (← `(∀ {Value : Type} (rows : List (Option (List Value))) (start : Nat),
+        ∀ offset ∈ (packFrom start rows).ends,
+          start ≤ offset ∧ offset ≤ start + (packFrom start rows).values.length))
+  ]
+
 open OpenAIVec.Polars in
 private def checkPolars : CommandElabM (Array Name) := do
   let pin := Required.checkTheorem `OpenAIVec.Polars
@@ -396,6 +410,7 @@ run_cmd do
   required := required ++ (← checkProvider)
   required := required ++ (← checkAdaptive)
   required := required ++ (← checkCheckpoint)
+  required := required ++ (← checkEmbeddingColumns)
   required := required ++ (← checkPolars)
   let allowed := #[`propext, `Classical.choice, `Quot.sound]
   let mut theorems : Array Json := #[]
@@ -435,7 +450,8 @@ run_cmd do
         ("BOUNDS", OpenAIVec.Bounds.cases),
         ("PROVIDER", OpenAIVec.Provider.cases),
         ("ADAPT", OpenAIVec.Adaptive.cases),
-        ("CHECKPOINT", OpenAIVec.Checkpoint.cases)] ++ OpenAIVec.Polars.cases)),
+        ("CHECKPOINT", OpenAIVec.Checkpoint.cases),
+        ("EMBED-COLUMN-001", OpenAIVec.Integrations.EmbeddingColumns.cases)] ++ OpenAIVec.Polars.cases)),
       ("OPENAIVEC_TASK_CONFORMANCE", OpenAIVec.SchemaTasks.taskConformance),
       ("OPENAIVEC_EXECUTION_CONFORMANCE", OpenAIVec.Execution.conformanceJson),
       ("OPENAIVEC_INTEGRATIONS_CONFORMANCE", OpenAIVec.Integrations.conformanceJson)] do

@@ -106,7 +106,8 @@ do not change its Polars dtype.
 A `null` Struct is distinct from a valid Struct with all fields `null`. A value
 that cannot be converted (for example an integer outside the `Int64` range)
 raises an exception. Embeddings always use `List(Float32)`, including with zero
-rows and regardless of vector dimension.
+rows and regardless of vector dimension. They are assembled from a
+[typed value buffer](embeddings.md#embed-column-001-polars-and-duckdb-output-columns).
 
 ## POLARS-004: Cache, batching, and SDK options
 
@@ -203,7 +204,7 @@ there is no subsequent inference for that operation.
 | P-22 | Struct field | A named value within a `Struct`; its name and type come from a declared response model field. | POLARS-003 |
 | P-23 | `.ai` namespace | The class-level Polars extension name for synchronous calls, installed on both frame classes. An `.ai` conflict prevents import. | POLARS-001, 006 |
 | P-24 | response ID | The core's identifier for matching a provider response to a request input, not a row position. | POLARS-005 |
-| P-25 | embedding | A numeric vector stored as `List(Float32)`. Dimension is the number of values in one vector, not part of its dtype. | POLARS-001 to 004 |
+| P-25 | embedding | A numeric vector stored as `List(Float32)`. Dimension is the number of values in one vector, not part of its dtype. See [E-02](embeddings.md#glossary-for-output-columns) for the typed value buffer. | POLARS-001 to 004; EMBED-COLUMN-001 |
 | P-26 | SDK option | A keyword argument forwarded to the SDK; transport retries, validation corrections, and request limits have separate controls. | POLARS-002, 004, 005 |
 | P-27 | preprocessing | Polars plan operations before materialization, including filtering (selecting rows) and projection (selecting columns). | POLARS-001 |
 | P-28 | wire alias | A name used by the SDK payload in place of a declared model attribute name. It is not the Struct field name. | POLARS-003 |
