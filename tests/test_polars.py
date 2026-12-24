@@ -1019,7 +1019,7 @@ class TestSeriesSync:
     def test_preflight_rejects_bad_options(self, sdk, kwargs, expected_error, match):
         series = pl.Series("text", ["a"])
         with pytest.raises(expected_error, match=match):
-            series.ai.responses("echo", show_progress=False, **kwargs)
+            series.ai.responses("echo", **{"show_progress": False, **kwargs})
         sdk.responses.parse.assert_not_called()
 
     def test_preflight_rejects_bad_input_dtype(self, sdk):
