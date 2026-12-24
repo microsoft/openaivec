@@ -4,6 +4,7 @@ import json
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 from pydantic import BaseModel
 
@@ -51,21 +52,6 @@ class TestDataFrameSync:
         assert len(results) == 2
         assert results.index.equals(df.index)
         assert all(isinstance(result, str) for result in results)
-
-    def test_dataframe_similarity(self, vector_dataframe):
-        similarity_scores = vector_dataframe.ai.similarity("vector1", "vector2")
-        expected_scores = [1.0, 1.0, 0.0]
-        assert np.allclose(similarity_scores, expected_scores)
-
-    def test_dataframe_similarity_invalid_vectors(self):
-        df = pd.DataFrame(
-            {
-                "vector1": [np.array([1, 0]), "invalid", np.array([1, 1])],
-                "vector2": [np.array([1, 0]), np.array([0, 1]), np.array([1, -1])],
-            }
-        )
-        with pytest.raises(TypeError):
-            df.ai.similarity("vector1", "vector2")
 
     def test_dataframe_fillna(self):
         df_complete = pd.DataFrame(
@@ -195,6 +181,51 @@ class TestDataFrameSync:
         missing_rows = df_with_missing[df_with_missing["name"].isna()]
         assert len(missing_rows) == 2
         assert missing_rows.index.tolist() == [2, 4]
+
+
+def test_dataframe_similarity(vector_dataframe):
+    similarity_scores = vector_dataframe.ai.similarity("vector1", "vector2")
+    expected_scores = [1.0, 1.0, 0.0]
+    assert np.allclose(similarity_scores, expected_scores)
+
+
+def test_dataframe_similarity_invalid_vectors():
+    df = pd.DataFrame(
+        {
+            "vector1": [np.array([1, 0]), "invalid", np.array([1, 1])],
+            "vector2": [np.array([1, 0]), np.array([0, 1]), np.array([1, -1])],
+        }
+    )
+    with pytest.raises(TypeError):
+        df.ai.similarity("vector1", "vector2")
+
+
+def test_similarity_integer_product_does_not_overflow():
+    vector = np.array([100, 100], dtype=np.int8)
+    df = pd.DataFrame({"a": [vector], "b": [vector]})
+    assert df.ai.similarity("a", "b").iloc[0] == pytest.approx(1.0)
+
+
+def test_similarity_rejects_broadcast_dimensions():
+    with pytest.raises(TypeError, match="consistent dimensions"):
+        pd.DataFrame({"a": [[1]], "b": [[1, 1]]}).ai.similarity("a", "b")
+
+
+def test_similarity_rejects_ragged_arrow_rows():
+    dtype = pd.ArrowDtype(pa.list_(pa.float32()))
+    df = pd.DataFrame({"a": [[1], [0, 0, 1]], "b": [[1, 0], [0, 1]]}, dtype=dtype)
+    with pytest.raises(TypeError, match="consistent dimensions"):
+        df.ai.similarity("a", "b")
+
+
+@pytest.mark.parametrize("size", [-1, 2])
+def test_similarity_arrow_slice_and_empty_input(size):
+    dtype = pd.ArrowDtype(pa.list_(pa.float32(), size))
+    df = pd.DataFrame({"a": [[1, 1], [1, 0], [0, 1]], "b": [[1, 1], [0, 1], [0, 1]]}, dtype=dtype)
+    result = df.iloc[1:].ai.similarity("a", "b")
+    np.testing.assert_allclose(result, [0.0, 1.0])
+    assert result.index.equals(df.index[1:])
+    assert df.iloc[:0].ai.similarity("a", "b").empty
 
 
 def test_dataframe_similarity_zero_norm_returns_nan():

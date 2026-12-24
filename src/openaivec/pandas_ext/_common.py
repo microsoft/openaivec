@@ -66,25 +66,32 @@ def _embeddings_to_series(
     return pd.Series(arrow_arr, index=index, name=name, dtype=pd.ArrowDtype(pa.list_(pa.float32(), dim)))
 
 
-def _embedding_series_to_matrix(series: pd.Series) -> NDArray[np.float32]:
-    """Extract a 2D float32 numpy matrix from an embedding Series.
+def _embedding_series_to_matrix(series: pd.Series) -> NDArray[np.floating]:
+    """Return a floating-point matrix with one row per embedding.
 
-    When the Series is Arrow-backed (``FixedSizeListArray``), the flat
-    buffer is extracted with zero copy.  For plain object columns the
-    fallback uses ``np.vstack``.
-
-    Args:
-        series (pd.Series): Series of embedding vectors.
-
-    Returns:
-        NDArray[np.float32]: 2D matrix of shape ``(n_rows, dim)``.
+    Keep float embeddings in their original precision. Promote integers
+    before computing dot products so multiplication cannot wrap around.
     """
+    if series.empty:
+        return np.empty((0, 0), dtype=np.float32)
     if hasattr(series, "array") and hasattr(series.array, "_pa_array"):
-        pa_chunked = cast(Any, series.array)._pa_array
-        chunk = pa_chunked.combine_chunks()
-        flat = chunk.values.to_numpy(zero_copy_only=False)
-        return flat.reshape(len(chunk), -1).astype(np.float32, copy=False)
-    return np.vstack(series.tolist())
+        chunk = cast(Any, series.array)._pa_array.combine_chunks()
+        if chunk.null_count:
+            raise ValueError("Missing embedding vector")
+        if not pa.types.is_fixed_size_list(chunk.type):
+            lengths = chunk.value_lengths().to_numpy()
+            if not np.all(lengths == lengths[0]):
+                raise ValueError("Inconsistent embedding dimensions")
+        matrix = chunk.flatten().to_numpy(zero_copy_only=False).reshape(len(chunk), -1)
+    else:
+        matrix = np.stack(series.tolist())
+    if matrix.ndim != 2:
+        raise ValueError("Expected one-dimensional embedding vectors")
+    if np.issubdtype(matrix.dtype, np.integer) or matrix.dtype == np.bool_:
+        return matrix.astype(np.float64)
+    if not np.issubdtype(matrix.dtype, np.floating):
+        raise TypeError("Expected numeric embedding vectors")
+    return matrix
 
 
 def _extract_value(x, series_name):

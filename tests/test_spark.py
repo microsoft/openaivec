@@ -26,6 +26,11 @@ from openaivec.spark_ext import (
 from openaivec.task import nlp
 
 
+def test_similarity_udf_rejects_broadcast_dimensions():
+    with pytest.raises(TypeError, match="consistent dimensions"):
+        similarity_udf().func(pd.Series([[1]]), pd.Series([[1, 1]]))
+
+
 @pytest.mark.spark
 @pytest.mark.requires_api
 class TestSparkUDFs:

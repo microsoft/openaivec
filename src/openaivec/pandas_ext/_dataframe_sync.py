@@ -613,6 +613,8 @@ class OpenAIVecDataFrameAccessor:
         try:
             left = _embedding_series_to_matrix(cast(pd.Series, self._obj[col1]))
             right = _embedding_series_to_matrix(cast(pd.Series, self._obj[col2]))
+            if left.shape != right.shape:
+                raise ValueError("Incompatible embedding dimensions")
         except Exception as exc:
             raise TypeError("Both columns must contain numeric vectors with consistent dimensions.") from exc
 
