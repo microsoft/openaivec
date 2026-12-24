@@ -171,6 +171,8 @@ plugins:
           paths:
             - src
           options:
+            extensions:
+              - formal/polars_docstrings.py
             docstring_style: google
             docstring_options:
               warn_missing_types: false
