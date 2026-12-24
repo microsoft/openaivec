@@ -511,14 +511,14 @@ inductive Engine where
 
 def scalarType : Engine → Scalar → Option SqlType
   | .duckdb, .text | .duckdb, .literal => some (.atom "VARCHAR")
-  | .duckdb, .integer => some (.atom "INTEGER")
+  | .duckdb, .integer => some (.atom "BIGINT")
   | .duckdb, .floating => some (.atom "DOUBLE")
   | .duckdb, .boolean => some (.atom "BOOLEAN")
   | .duckdb, .binary => some (.atom "BLOB")
   | .duckdb, .timestamp => some (.atom "TIMESTAMP")
   | .duckdb, .date => some (.atom "DATE")
   | .duckdb, .time => some (.atom "TIME")
-  | .duckdb, .decimal => some (.atom "DECIMAL")
+  | .duckdb, .decimal => some (.atom "DECIMAL(38,18)")
   | .duckdb, .uuid => some (.atom "UUID")
   | .duckdb, .dictionary => some (.atom "JSON")
   | .spark, .text | .spark, .literal => some (.atom "StringType")

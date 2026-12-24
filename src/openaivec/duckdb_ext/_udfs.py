@@ -25,6 +25,7 @@ from openaivec.duckdb_ext._types import _pydantic_to_struct_type, _serialize_for
 
 __all__ = ["responses_udf", "embeddings_udf", "task_udf"]
 
+
 def responses_udf(
     conn: duckdb.DuckDBPyConnection,
     name: str,
@@ -126,7 +127,7 @@ def responses_udf(
         out: list[Any] = [None] * len(texts)
         for idx, result in zip(non_null_indices, results):
             if is_structured and isinstance(result, BaseModel):
-                out[idx] = _serialize_for_duckdb(result.model_dump())
+                out[idx] = _serialize_for_duckdb(result.model_dump(), arrow_type)
             elif result is not None:
                 out[idx] = str(result)
 
