@@ -76,11 +76,20 @@ Integers outside `[-2**63, 2**63 - 1]` raise a worker error identifying the
 field path, including any nested field and array index. Missing results do not
 round large integer values in other rows.
 
+`Literal` fields use the same Spark type as their non-null choices:
+`Literal[0, 1]` is `LongType`, `Literal[True, False]` is `BooleanType`,
+and string literals remain `StringType`. Optional fields and array elements
+follow the same rule. A domain with no non-null choice, mixed types
+(including `bool` mixed with `int`), unsupported types, or an out-of-range
+integer is rejected at registration with the field path. For example,
+`Row.details[].codes[]` identifies an annotation inside two arrays.
+
 **Schema migration:** Structured numeric fields were previously Spark `INT`
 (`IntegerType`) and `FLOAT` (`FloatType`). Update downstream schemas or tables
 to `BIGINT` (`LongType`) and `DOUBLE` (`DoubleType`), including nested and array
 fields. If a consumer must retain its old schema, cast explicitly after
-checking that narrowing is safe for its data. This change does not affect the
+checking that narrowing is safe for its data. Integer and boolean `Literal`
+fields also no longer declare `StringType`. These changes do not affect the
 `ArrayType(FloatType())` returned by `embeddings_udf()` or the `FloatType`
 returned by `similarity_udf()`. The latter requires equal vector dimensions
 for every row it processes.

@@ -283,6 +283,20 @@ private def checkEmbeddingColumns : CommandElabM (Array Name) := do
           start ≤ offset ∧ offset ≤ start + (packFrom start rows).values.length))
   ]
 
+open OpenAIVec.Integrations in
+private def checkSparkLiterals : CommandElabM (Array Name) := do
+  let pin := Required.checkTheorem `OpenAIVec.Integrations
+  return #[
+    ← pin `OpenAIVec.Integrations.spark_literal_scalar_iff
+      (← `(∀ (values : List (Option SparkLiteral)) (kind : Scalar),
+        sparkLiteralScalar values = some kind ↔
+          values.filterMap id ≠ [] ∧ ∀ value ∈ values.filterMap id, value.scalar = some kind)),
+    ← pin `OpenAIVec.Integrations.spark_literal_array_schema
+      (← `(∀ (values : List (Option SparkLiteral)),
+        sqlType .spark (.optional .pep604 (.array (.sparkLiteral values))) =
+          ((sparkLiteralScalar values).bind (scalarType .spark)).map SqlType.array))
+  ]
+
 open OpenAIVec.NumericResults OpenAIVec.Integrations in
 private def checkNumericResults : CommandElabM (Array Name) := do
   let pin := Required.checkTheorem `OpenAIVec.NumericResults
@@ -490,6 +504,7 @@ run_cmd do
   required := required ++ (← checkAdaptive)
   required := required ++ (← checkCheckpoint)
   required := required ++ (← checkEmbeddingColumns)
+  required := required ++ (← checkSparkLiterals)
   required := required ++ (← checkNumericResults)
   required := required ++ (← checkResponseContracts)
   required := required ++ (← checkPolars)
@@ -535,6 +550,7 @@ run_cmd do
         ("EMBED-COLUMN-001", OpenAIVec.Integrations.EmbeddingColumns.cases),
         ("COSINE", OpenAIVec.NumericResults.Cosine.cases),
         ("SPARK_NUMERIC", OpenAIVec.NumericResults.Spark.cases),
+        ("SPARK_LITERAL", OpenAIVec.Integrations.sparkLiteralCases),
         ("EMBEDDING_RESULTS", OpenAIVec.NumericResults.Embeddings.cases),
         ("PARSE", OpenAIVec.ResponseContracts.parseCases),
         ("INFERRED-CACHE", OpenAIVec.ResponseContracts.recordCases),

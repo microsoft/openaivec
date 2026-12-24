@@ -73,7 +73,7 @@ namespace Spark
 
 open OpenAIVec.Integrations
 
-abbrev SignedLong (n : Int) : Prop := -(2 ^ 63 : Int) ≤ n ∧ n < 2 ^ 63
+abbrev SignedLong (n : Int) : Prop := OpenAIVec.Integrations.Spark.SignedLong n
 
 def longValue (path : String) : Option Int → Except String (Option Int)
   | none => .ok none

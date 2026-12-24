@@ -189,7 +189,7 @@
   },
   {
     "title": "Spark partition isolation",
-    "contract": "Each partition invocation has its own cache and concurrency bound. Structured results retain the declared Arrow columns when every result is missing. Captured client ownership governs cleanup. Structured numeric fields use signed 64-bit integers and doubles, including within arrays and nested structs. Out-of-range integers are rejected and missing values stay null.",
+    "contract": "Each partition invocation has its own cache and concurrency bound. Structured results retain the declared Arrow columns when every result is missing. Captured client ownership governs cleanup. Structured numeric fields use signed 64-bit integers and doubles, including within arrays and nested structs. Out-of-range integers are rejected and missing values stay null. A Literal field uses its common supported non-null type or fails registration.",
     "sources": [
       "docs/api/spark_ext.md",
       "docs/examples/spark.ipynb"
@@ -205,7 +205,9 @@
       "OpenAIVec.NumericResults.Spark.long_value_exact",
       "OpenAIVec.NumericResults.Spark.long_value_rejects_outside",
       "OpenAIVec.NumericResults.Spark.missing_long_stays_null",
-      "OpenAIVec.NumericResults.Spark.numeric_types_under_optional_and_array"
+      "OpenAIVec.NumericResults.Spark.numeric_types_under_optional_and_array",
+      "OpenAIVec.Integrations.spark_literal_scalar_iff",
+      "OpenAIVec.Integrations.spark_literal_array_schema"
     ],
     "evidence": [
       "tests/core/test_spark_concurrency_scope.py",
