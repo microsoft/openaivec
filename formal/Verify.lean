@@ -418,17 +418,22 @@ private def checkPolars : CommandElabM (Array Name) := do
       (← `(∀ (request : Request) (frame : Frame) (convert : Json → Except Failure Json)
         (values : List (Option Json)) (output : Output), finish request frame convert values = .ok output →
         output.columns = frame.columns ++ [request.output] ∧ output.rows.map Prod.fst = frame.rows)),
-    ← pin `OpenAIVec.Polars.namespace_collision_leaves_both_unchanged
-      (← `(∀ dataFrameTaken lazyFrameTaken : Bool, (dataFrameTaken || lazyFrameTaken) = true →
-        register dataFrameTaken lazyFrameTaken = ((dataFrameTaken, lazyFrameTaken), some .namespaceTaken))),
+    ← pin `OpenAIVec.Polars.namespace_collision_leaves_slots_unchanged
+      (← `(∀ (slots : NamespaceSlots), (slots.dataFrame || slots.lazyFrame || slots.series) = true →
+        register slots = (slots, some .namespaceTaken))),
     ← pin `OpenAIVec.Polars.free_namespaces_install_together
-      (← `(register false false = ((true, true), none))),
+      (← `(∀ (strict : Bool), registerAccessors ⟨false, false, false⟩ ⟨false, false, false⟩ strict =
+        ⟨⟨true, true, true⟩, ⟨true, true, true⟩, none, none⟩)),
     ← pin `OpenAIVec.Polars.sync_conflict_aborts_registration
-      (← `(∀ (ai aio : Bool × Bool), (ai.1 || ai.2) = true →
-        registerAccessors ai aio = ⟨ai, aio, some .namespaceTaken, none⟩)),
+      (← `(∀ (ai aio : NamespaceSlots) (strict : Bool), (ai.dataFrame || ai.lazyFrame || ai.series) = true →
+        registerAccessors ai aio strict = ⟨ai, aio, some .namespaceTaken, none⟩)),
     ← pin `OpenAIVec.Polars.async_conflict_keeps_sync_registration
-      (← `(∀ (aio : Bool × Bool), (aio.1 || aio.2) = true →
-        registerAccessors (false, false) aio = ⟨(true, true), aio, none, some .namespaceTaken⟩)),
+      (← `(∀ (aio : NamespaceSlots), (aio.dataFrame || aio.lazyFrame || aio.series) = true →
+        registerAccessors ⟨false, false, false⟩ aio false = ⟨⟨true, true, true⟩, aio, none, some .namespaceTaken⟩)),
+    ← pin `OpenAIVec.Polars.async_conflict_as_error_leaves_namespaces_unchanged
+      (← `(∀ (aio : NamespaceSlots), (aio.dataFrame || aio.lazyFrame || aio.series) = true →
+        registerAccessors ⟨false, false, false⟩ aio true =
+          ⟨⟨false, false, false⟩, aio, some .warningAsError, none⟩)),
     ← pin `OpenAIVec.Polars.Async.reachable_bound
       (← `(∀ (limit : Nat) (rows : List Row) (events : List Async.Event),
         (Async.run limit rows events).running.length ≤ limit)),

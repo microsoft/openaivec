@@ -174,10 +174,15 @@ class _PreparedFrame:
 
 @dataclass(frozen=True)
 class _FrameOperations:
-    _frame: pl.DataFrame | pl.LazyFrame
+    _source: pl.DataFrame | pl.LazyFrame | pl.Series
 
     def _prepare(self, column: str, output: str) -> _PreparedFrame:
-        frame = self._frame.collect() if isinstance(self._frame, pl.LazyFrame) else self._frame
+        if isinstance(self._source, pl.Series):
+            frame = _series_frame(self._source)
+        elif isinstance(self._source, pl.LazyFrame):
+            frame = self._source.collect()
+        else:
+            frame = self._source
         if column not in frame.columns:
             raise ValueError(f"Polars input column {column!r} is missing")
         if output in frame.columns:
@@ -657,7 +662,9 @@ def _series_output(frame: pl.DataFrame, name: str) -> pl.Series:
 class _SeriesOperations:
     _series: pl.Series
 
-    def _output_name(self, output: str | None) -> str:
+    def _validate_series_args(self, output: str | None, api_kwargs: dict[str, Any]) -> str:
+        if "column" in api_kwargs:
+            raise TypeError("Polars Series methods do not accept a column argument")
         if output is None:
             return self._series.name
         if not isinstance(output, str):
@@ -679,8 +686,8 @@ class _SyncSeriesOperations(_SeriesOperations):
         retry_policy: RetryPolicy | None,
         api_kwargs: dict[str, Any],
     ) -> pl.Series:
-        name = self._output_name(output)
-        frame = _SyncFrameOperations(_series_frame(self._series))._responses(
+        name = self._validate_series_args(output, api_kwargs)
+        frame = _SyncFrameOperations(self._series)._responses(
             _SERIES_INPUT_COLUMN,
             instructions,
             output=_SERIES_OUTPUT_COLUMN,
@@ -726,8 +733,8 @@ class _SyncSeriesOperations(_SeriesOperations):
         retry_policy: RetryPolicy | None,
         api_kwargs: dict[str, Any],
     ) -> pl.Series:
-        name = self._output_name(output)
-        frame = _SyncFrameOperations(_series_frame(self._series))._embeddings(
+        name = self._validate_series_args(output, api_kwargs)
+        frame = _SyncFrameOperations(self._series)._embeddings(
             _SERIES_INPUT_COLUMN,
             output=_SERIES_OUTPUT_COLUMN,
             batch_size=batch_size,
@@ -754,20 +761,8 @@ class _AsyncSeriesOperations(_SeriesOperations):
         retry_policy: RetryPolicy | None,
         api_kwargs: dict[str, Any],
     ) -> pl.Series:
-        name = self._output_name(output)
-        _validate_concurrency(max_concurrency)
-        options = _validate_options(
-            _SERIES_INPUT_COLUMN,
-            _SERIES_OUTPUT_COLUMN,
-            batch_size,
-            show_progress,
-            retry_policy,
-            api_kwargs,
-            responses=True,
-        )
-        _validate_response_args(instructions, response_format, max_validation_retries)
-        source = await to_thread(_series_frame, self._series)
-        frame = await _AsyncFrameOperations(source)._responses(
+        name = self._validate_series_args(output, api_kwargs)
+        frame = await _AsyncFrameOperations(self._series)._responses(
             _SERIES_INPUT_COLUMN,
             instructions,
             output=_SERIES_OUTPUT_COLUMN,
@@ -777,7 +772,7 @@ class _AsyncSeriesOperations(_SeriesOperations):
             show_progress=show_progress,
             max_validation_retries=max_validation_retries,
             retry_policy=retry_policy,
-            **options,
+            **api_kwargs,
         )
         return await to_thread(_series_output, frame, name)
 
@@ -817,28 +812,16 @@ class _AsyncSeriesOperations(_SeriesOperations):
         retry_policy: RetryPolicy | None,
         api_kwargs: dict[str, Any],
     ) -> pl.Series:
-        name = self._output_name(output)
-        _validate_concurrency(max_concurrency)
-        options = _validate_options(
-            _SERIES_INPUT_COLUMN,
-            _SERIES_OUTPUT_COLUMN,
-            batch_size,
-            show_progress,
-            retry_policy,
-            api_kwargs,
-            responses=False,
-        )
-        effective_limits = _embedding_limits(limits)
-        source = await to_thread(_series_frame, self._series)
-        frame = await _AsyncFrameOperations(source)._embeddings(
+        name = self._validate_series_args(output, api_kwargs)
+        frame = await _AsyncFrameOperations(self._series)._embeddings(
             _SERIES_INPUT_COLUMN,
             output=_SERIES_OUTPUT_COLUMN,
             batch_size=batch_size,
             max_concurrency=max_concurrency,
             show_progress=show_progress,
-            limits=effective_limits,
+            limits=limits,
             retry_policy=retry_policy,
-            **options,
+            **api_kwargs,
         )
         return await to_thread(_series_output, frame, name)
 
@@ -850,7 +833,8 @@ class _SeriesAI(_SyncSeriesOperations):
     Import ``openaivec.polars_ext`` to register the namespace. Each method
     returns a new ``pl.Series`` with the original row order and null positions
     preserved, using the same batching, caching, and conversion rules as
-    ``DataFrame.ai``.
+    ``DataFrame.ai``. Use a String or Null series as the input; do not pass
+    ``column``.
     """
 
     def responses(
@@ -873,7 +857,7 @@ class _SeriesAI(_SyncSeriesOperations):
 
         Args:
             instructions (str): System instructions for the Responses API.
-            output (str | None): Name of the returned series; None preserves the input name.
+            output (str | None): Name of the returned series; None uses the input series name.
             response_format (type[str] | type[BaseModel]): Text or a supported Pydantic response model.
             batch_size (int | None): Cache batch size. None auto-tunes; a positive integer
                 fixes the size and a nonpositive integer selects all remaining inputs.
@@ -919,7 +903,7 @@ class _SeriesAI(_SyncSeriesOperations):
 
         Args:
             task (PreparedTask): Instructions and response format for this operation.
-            output (str | None): Name of the returned series; None preserves the input name.
+            output (str | None): Name of the returned series; None uses the input series name.
             batch_size (int | None): Cache batch size. None auto-tunes; a positive integer
                 fixes the size and a nonpositive integer selects all remaining inputs.
             show_progress (bool): Show progress in notebook environments.
@@ -962,7 +946,7 @@ class _SeriesAI(_SyncSeriesOperations):
         core rejects empty strings instead of treating them as nulls.
 
         Args:
-            output (str | None): Name of the returned series; None preserves the input name.
+            output (str | None): Name of the returned series; None uses the input series name.
             batch_size (int | None): Cache batch size. None auto-tunes; a positive integer
                 fixes the size and a nonpositive integer selects all remaining inputs.
             show_progress (bool): Show progress in notebook environments.
@@ -993,9 +977,10 @@ class _SeriesAI(_SyncSeriesOperations):
 class _SeriesAIO(_AsyncSeriesOperations):
     """Run asynchronous inference on a ``pl.Series`` via ``series.aio``.
 
-    Await each method to get a new ``pl.Series``. Series preparation and output
-    construction run in a worker thread; inference uses the configured async
-    client on the event loop.
+    Await each method to get a new ``pl.Series``. Use a String or Null series
+    as the input; do not pass ``column``. After local argument checks, series
+    preparation and output construction run in a worker thread. Inference uses
+    the configured async client on the event loop.
     """
 
     async def responses(
@@ -1019,7 +1004,7 @@ class _SeriesAIO(_AsyncSeriesOperations):
 
         Args:
             instructions (str): System instructions for the Responses API.
-            output (str | None): Name of the returned series; None preserves the input name.
+            output (str | None): Name of the returned series; None uses the input series name.
             response_format (type[str] | type[BaseModel]): Text or a supported Pydantic response model.
             batch_size (int | None): Cache batch size. None auto-tunes; a positive integer
                 fixes the size and a nonpositive integer selects all remaining inputs.
@@ -1070,7 +1055,7 @@ class _SeriesAIO(_AsyncSeriesOperations):
 
         Args:
             task (PreparedTask): Instructions and response format for this operation.
-            output (str | None): Name of the returned series; None preserves the input name.
+            output (str | None): Name of the returned series; None uses the input series name.
             batch_size (int | None): Cache batch size. None auto-tunes; a positive integer
                 fixes the size and a nonpositive integer selects all remaining inputs.
             max_concurrency (int): Positive cap on concurrent batch workers for this call, not a rate limit.
@@ -1118,7 +1103,7 @@ class _SeriesAIO(_AsyncSeriesOperations):
         them as nulls.
 
         Args:
-            output (str | None): Name of the returned series; None preserves the input name.
+            output (str | None): Name of the returned series; None uses the input series name.
             batch_size (int | None): Cache batch size. None auto-tunes; a positive integer
                 fixes the size and a nonpositive integer selects all remaining inputs.
             max_concurrency (int): Positive cap on concurrent batch workers for this call, not a rate limit.
