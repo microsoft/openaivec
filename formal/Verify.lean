@@ -2,6 +2,8 @@ import Lean
 import Required
 import OpenAIVec.Rows
 import OpenAIVec.Similarity
+import OpenAIVec.NumericResults
+import OpenAIVec.ResponseContracts
 import OpenAIVec.TypedKeys
 import OpenAIVec.FileIdentity
 import OpenAIVec.SparkSchema
@@ -281,6 +283,78 @@ private def checkEmbeddingColumns : CommandElabM (Array Name) := do
           start ≤ offset ∧ offset ≤ start + (packFrom start rows).values.length))
   ]
 
+open OpenAIVec.NumericResults OpenAIVec.Integrations in
+private def checkNumericResults : CommandElabM (Array Name) := do
+  let pin := Required.checkTheorem `OpenAIVec.NumericResults
+  return #[
+    ← pin `OpenAIVec.NumericResults.Cosine.compatible_iff_rectangular
+      (← `(∀ (left right : Cosine.Rows),
+        Cosine.compatible left right = true ↔ Cosine.RectangularPair left right)),
+    ← pin `OpenAIVec.NumericResults.Cosine.evaluate_preserves_count
+      (← `(∀ (left right : Cosine.Rows) (scores : List (Option (Int × Int × Int))),
+        Cosine.evaluate left right = some scores → scores.length = left.length)),
+    ← pin `OpenAIVec.NumericResults.Cosine.zero_vector_has_no_score
+      (← `(∀ (count : Nat) (row : List Int),
+        Cosine.moments (List.replicate count 0) row = none ∧
+        Cosine.moments row (List.replicate count 0) = none)),
+    ← pin `OpenAIVec.NumericResults.Spark.long_value_exact
+      (← `(∀ (path : String) (input output : Int),
+        Spark.longValue path (some input) = Except.ok (some output) ↔
+          (-(2 ^ 63 : Int) ≤ input ∧ input < 2 ^ 63) ∧ output = input)),
+    ← pin `OpenAIVec.NumericResults.Spark.long_value_rejects_outside
+      (← `(∀ (path : String) (input : Int),
+        Spark.longValue path (some input) = Except.error path ↔
+          ¬ (-(2 ^ 63 : Int) ≤ input ∧ input < 2 ^ 63))),
+    ← pin `OpenAIVec.NumericResults.Spark.missing_long_stays_null
+      (← `(∀ path : String, Spark.longValue path none = Except.ok none)),
+    ← pin `OpenAIVec.NumericResults.Spark.numeric_types_under_optional_and_array
+      (← `(sqlType .spark (.optional .pep604 (.scalar .integer)) = some (.atom "LongType") ∧
+        sqlType .spark (.array (.optional .pep604 (.scalar .floating))) =
+          some (.array (.atom "DoubleType")))),
+    ← pin `OpenAIVec.NumericResults.Embeddings.edit_preserves_other_result
+      (← `(∀ (batch : Embeddings.Batch) (selected other : Nat) (value : Embeddings.Vector),
+        selected ≠ other → (Embeddings.edit batch selected value).rows[other]? = batch.rows[other]?)),
+    ← pin `OpenAIVec.NumericResults.Embeddings.read_after_edit_is_cache_hit
+      (← `(∀ (provider : String → Embeddings.Vector) (cached keys later : List String)
+        (index : Nat) (replacement : Embeddings.Vector),
+        (∀ key ∈ later, key ∈ keys) →
+        let after := Embeddings.read provider
+          (Embeddings.edit (Embeddings.read provider cached keys) index replacement).cached later
+        after.requests = [] ∧ after.rows = later.map provider))
+  ]
+
+open OpenAIVec.ResponseContracts in
+private def checkResponseContracts : CommandElabM (Array Name) := do
+  let pin := Required.checkTheorem `OpenAIVec.ResponseContracts
+  return #[
+    ← pin `OpenAIVec.ResponseContracts.work_membership
+      (← `(∀ (scope : OpenAIVec.ResponseContracts.Scope) (blocked : List Key) (inputs : List String) (input : String),
+        (scope, input) ∈ work scope blocked inputs ↔ input ∈ inputs ∧ (scope, input) ∉ blocked)),
+    ← pin `OpenAIVec.ResponseContracts.result_at_position
+      (← `(∀ (scope : OpenAIVec.ResponseContracts.Scope) (entries : Entries) (inputs : List String) (i : Nat),
+        (results scope entries inputs)[i]? =
+          inputs[i]?.map (fun input => entries.lookup (scope, input)))),
+    ← pin `OpenAIVec.ResponseContracts.writing_isolated
+      (← `(∀ (scope other : OpenAIVec.ResponseContracts.Scope) (entries : Entries) (input : String)
+        (value : Option String),
+        other ≠ scope →
+          results other (((scope, input), value) :: entries) [input] = results other entries [input])),
+    ← pin `OpenAIVec.ResponseContracts.restore_iff
+      (← `(∀ (rebuilt : String) (valid : String → Bool) (record : Record),
+        restore rebuilt valid record = some record.value ↔
+          record.version = 1 ∧ record.schema = rebuilt ∧ valid record.value = true)),
+    ← pin `OpenAIVec.ResponseContracts.admits_iff
+      (← `(∀ (budget : Budget) (items envelope instructions schema : Nat),
+        admits budget items envelope instructions schema = true ↔
+          0 < items ∧ items ≤ budget.maxItems ∧
+          envelope + instructions + schema + 32 + budget.feedbackReserve +
+            max budget.outputCap (budget.expectedPerItem * items) ≤ budget.maxTokens)),
+    ← pin `OpenAIVec.ResponseContracts.correction_replaces_reserve
+      (← `(∀ (budget : Budget) (items envelope amended schema : Nat),
+        estimate { budget with feedbackReserve := 0 } items envelope amended schema =
+          envelope + amended + schema + 32 + max budget.outputCap (budget.expectedPerItem * items)))
+  ]
+
 open OpenAIVec.Polars in
 private def checkPolars : CommandElabM (Array Name) := do
   let pin := Required.checkTheorem `OpenAIVec.Polars
@@ -411,6 +485,8 @@ run_cmd do
   required := required ++ (← checkAdaptive)
   required := required ++ (← checkCheckpoint)
   required := required ++ (← checkEmbeddingColumns)
+  required := required ++ (← checkNumericResults)
+  required := required ++ (← checkResponseContracts)
   required := required ++ (← checkPolars)
   let allowed := #[`propext, `Classical.choice, `Quot.sound]
   let mut theorems : Array Json := #[]
@@ -451,7 +527,13 @@ run_cmd do
         ("PROVIDER", OpenAIVec.Provider.cases),
         ("ADAPT", OpenAIVec.Adaptive.cases),
         ("CHECKPOINT", OpenAIVec.Checkpoint.cases),
-        ("EMBED-COLUMN-001", OpenAIVec.Integrations.EmbeddingColumns.cases)] ++ OpenAIVec.Polars.cases)),
+        ("EMBED-COLUMN-001", OpenAIVec.Integrations.EmbeddingColumns.cases),
+        ("COSINE", OpenAIVec.NumericResults.Cosine.cases),
+        ("SPARK_NUMERIC", OpenAIVec.NumericResults.Spark.cases),
+        ("EMBEDDING_RESULTS", OpenAIVec.NumericResults.Embeddings.cases),
+        ("PARSE", OpenAIVec.ResponseContracts.parseCases),
+        ("INFERRED-CACHE", OpenAIVec.ResponseContracts.recordCases),
+        ("RESP-BUDGET", OpenAIVec.ResponseContracts.budgetCases)] ++ OpenAIVec.Polars.cases)),
       ("OPENAIVEC_TASK_CONFORMANCE", OpenAIVec.SchemaTasks.taskConformance),
       ("OPENAIVEC_EXECUTION_CONFORMANCE", OpenAIVec.Execution.conformanceJson),
       ("OPENAIVEC_INTEGRATIONS_CONFORMANCE", OpenAIVec.Integrations.conformanceJson)] do

@@ -91,12 +91,12 @@ Python comparison runs the actual planner with a deterministic tokenizer;
 separate offline tests use tiktoken, escaped text, Unicode, output caps and
 provider stubs to verify the dispatched requests.
 
-## Shared verification registration
+## Shared verification
 
-Import `OpenAIVec.ResponseContracts` in `Verify.lean`, pin the statements below
-using `Required.checkTheorem`, and add `parseCases`, `recordCases` and
-`budgetCases` to `OPENAIVEC_CONTRACT_CASES` under the corresponding IDs. Add
-the same IDs to `requirements.json` with the named pytest nodes and all case
+`Verify.lean` imports `OpenAIVec.ResponseContracts`, pins the statements below
+using `Required.checkTheorem`, and emits `parseCases`, `recordCases` and
+`budgetCases` in `OPENAIVEC_CONTRACT_CASES` under the corresponding IDs.
+`requirements.json` links those IDs to the named pytest nodes and all case
 IDs from the module. The proof names are relative to `OpenAIVec.ResponseContracts`.
 
 | Requirement | Checked statements | Comparison |
@@ -112,10 +112,9 @@ Case IDs, in fixture order:
 - RESP-BUDGET: `response-exact`, `response-over`, `response-singleton-exact`,
   `response-singleton-over`, `response-item-limit`, `response-output-reserve`.
 
-Extend the existing batching/caching, pandas and schema entries in
-`coverage.json` with the applicable statements and tests. The docs inventory
-already includes `docs/api/main.md` and `docs/api/pandas_ext.md`; do not add
-this formal document as a MkDocs source. The offline RESP-REPR regression is
+The batching/caching, pandas and schema entries in `coverage.json` link these
+statements and tests to the published documentation. This formal document is
+not a MkDocs source. The offline RESP-REPR regression is
 `tests/test_responses.py::test_wrapper_repr_does_not_access_the_provider`;
 it does not require a generated case group.
 

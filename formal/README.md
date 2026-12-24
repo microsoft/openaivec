@@ -65,6 +65,14 @@ through a fake HTTP transport. Neither Lean proof measures allocation or
 compares floating-point rounding; the no-boxing regression and the
 `benchmarks/embedding_materialization.py` measurements are separate evidence.
 
+The [numeric results contracts](numeric-results.md) compare cosine shape and
+row alignment, Spark structured numeric fields, and direct embedding result
+isolation. Floating-point precision, Spark's Arrow transport, and ownership of
+writable NumPy buffers are checked in Python, not proved by the model.
+The [Responses contracts](responses.md) compare parse scope, validation of
+inferred cache records, and exact text request estimates. Concrete model
+reconstruction and token counting remain implementation checks.
+
 The replay target is `Verify`, which imports every model module. The `--fresh`
 mode checks it and its transitive imports from an empty kernel environment.
 This also avoids the intermittent native process crash observed on macOS
