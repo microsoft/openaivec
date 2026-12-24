@@ -361,6 +361,25 @@
     ]
   },
   {
+    "id": "EMBED-COLUMN-001",
+    "issue": 296,
+    "proofs": [
+      "OpenAIVec.Integrations.EmbeddingColumns.read_packFrom",
+      "OpenAIVec.Integrations.EmbeddingColumns.row_ends_in_buffer"
+    ],
+    "implementation": [
+      "src/openaivec/_embedding_arrow.py",
+      "src/openaivec/polars_ext.py",
+      "src/openaivec/duckdb_ext/_udfs.py"
+    ],
+    "test": "tests/core/test_integrations_conformance.py::test_embedding_columns_match_lean",
+    "cases": [
+      "embedding-zero-rows",
+      "embedding-all-null",
+      "embedding-mixed-width-duplicates"
+    ]
+  },
+  {
     "id": "POLARS-001",
     "issue": 294,
     "proofs": [

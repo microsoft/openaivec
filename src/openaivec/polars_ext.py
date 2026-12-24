@@ -16,6 +16,7 @@ from pydantic import BaseModel
 
 from openaivec._cache import AsyncBatchCache, BatchCache
 from openaivec._cache.proxy import DEFAULT_MANAGED_CACHE_SIZE
+from openaivec._embedding_arrow import _embedding_list_array
 from openaivec._embeddings import AsyncBatchEmbeddings, BatchEmbeddings, EmbeddingLimits
 from openaivec._model import PreparedTask
 from openaivec._payload import _request_options
@@ -165,6 +166,10 @@ class _PreparedFrame:
         ordered = iter(results)
         aligned = [None if value is None else convert(next(ordered)) for value in self.values]
         return self.frame.hstack([pl.Series(output, aligned, dtype=dtype, strict=True)])
+
+    def append_embeddings(self, output: str, results: list[NDArray[np.float32]]) -> pl.DataFrame:
+        column = _embedding_list_array(self.values, results, large_offsets=True)
+        return self.frame.hstack([pl.Series(output, column)])
 
 
 @dataclass(frozen=True)
@@ -337,7 +342,9 @@ class _SyncFrameOperations(_FrameOperations):
             finally:
                 cache.close()
 
-        return self._append(column, output, pl.List(pl.Float32), infer, lambda row: row.tolist())
+        prepared = self._prepare(column, output)
+        results = infer(prepared.texts) if prepared.texts else []
+        return prepared.append_embeddings(output, results)
 
 
 @dataclass(frozen=True)
@@ -466,7 +473,9 @@ class _AsyncFrameOperations(_FrameOperations):
             finally:
                 await cache.aclose()
 
-        return await self._append(column, output, pl.List(pl.Float32), infer, lambda row: row.tolist())
+        prepared = await to_thread(self._prepare, column, output)
+        results = await infer(prepared.texts) if prepared.texts else []
+        return await to_thread(prepared.append_embeddings, output, results)
 
 
 @dataclass(frozen=True)

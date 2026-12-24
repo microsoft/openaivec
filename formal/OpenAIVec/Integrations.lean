@@ -25,6 +25,71 @@ theorem mapRows_at_position {Label Input Output : Type} (f : Input → Output)
     (mapRows f rows)[position]? = rows[position]?.map (fun (label, input) => (label, f input)) := by
   simp [mapRows]
 
+namespace EmbeddingColumns
+
+structure Layout (Value : Type) where
+  values : List Value
+  ends : List Nat
+  valid : List Bool
+
+def packFrom {Value : Type} (start : Nat) : List (Option (List Value)) → Layout Value
+  | [] => ⟨[], [], []⟩
+  | row :: rest =>
+    let values := row.getD []
+    let stop := start + values.length
+    let tail := packFrom stop rest
+    ⟨values ++ tail.values, stop :: tail.ends, row.isSome :: tail.valid⟩
+
+def readFrom {Value : Type} (start : Nat) (values : List Value) :
+    List Nat → List Bool → List (Option (List Value))
+  | stop :: ends, valid :: flags =>
+    let size := stop - start
+    (if valid then some (values.take size) else none) ::
+      readFrom stop (values.drop size) ends flags
+  | _, _ => []
+
+theorem read_packFrom {Value : Type} (rows : List (Option (List Value))) (start : Nat) :
+    let layout := packFrom start rows
+    readFrom start layout.values layout.ends layout.valid = rows := by
+  induction rows generalizing start with
+  | nil => rfl
+  | cons row rest ih =>
+    cases row <;> simp [packFrom, readFrom, ih]
+
+theorem row_ends_in_buffer {Value : Type} (rows : List (Option (List Value))) (start : Nat) :
+    ∀ offset ∈ (packFrom start rows).ends,
+      start ≤ offset ∧ offset ≤ start + (packFrom start rows).values.length := by
+  induction rows generalizing start with
+  | nil => simp [packFrom]
+  | cons row rest ih =>
+    intro offset belongs
+    simp only [packFrom, List.mem_cons, List.length_append] at belongs ⊢
+    rcases belongs with rfl | later
+    · omega
+    · obtain ⟨lower, upper⟩ := ih (start + (row.getD []).length) offset later
+      omega
+
+private def fixtureVectors : List (String × List Int) :=
+  [("wide", [2, -3, 5]), ("empty", []), ("short", [1])]
+
+private def embeddingCase (name : String) (inputs : List (Option String)) : Lean.Json :=
+  let rows := inputs.map (fun text => text.map (fun key => (fixtureVectors.lookup key).getD []))
+  let layout := packFrom 0 rows
+  Lean.Json.mkObj [
+    ("id", Lean.toJson name),
+    ("inputs", Lean.toJson inputs),
+    ("vectors", Lean.Json.mkObj (fixtureVectors.map (fun (key, vector) => (key, Lean.toJson vector)))),
+    ("expected", Lean.toJson (readFrom 0 layout.values layout.ends layout.valid)),
+    ("batches", Lean.toJson ((inputs.filterMap id).eraseDups.map (fun key => [key])))]
+
+def cases : Lean.Json := Lean.Json.arr #[
+  embeddingCase "embedding-zero-rows" [],
+  embeddingCase "embedding-all-null" [none, none],
+  embeddingCase "embedding-mixed-width-duplicates"
+    [none, some "wide", some "empty", none, some "short", some "wide", some "empty", none]]
+
+end EmbeddingColumns
+
 namespace Pandas
 
 /-- Consume one prediction per missing position. A parsed null or a missing response is `none`. -/

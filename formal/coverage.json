@@ -35,8 +35,8 @@
     ]
   },
   {
-    "title": "Transport retries and embeddings",
-    "contract": "SDK retries and explicit transport retries have one owner per request. An explicit policy caps waits and transport attempts, and validation corrections have a separate bound. Embedding request packing preserves order and honors the configured per-input, per-request token, and item limits.",
+    "title": "Transport retries, embedding requests, and embedding columns",
+    "contract": "SDK retries and explicit transport retries have one owner per request. An explicit policy caps waits and transport attempts, and validation corrections have a separate bound. Embedding request packing preserves order and honors provider limits. The Polars and DuckDB output column model reconstructs nullable, variable-width vectors from a flat value buffer, row offsets, and row validity.",
     "sources": [
       "docs/api/retries.md",
       "docs/api/embeddings.md"
@@ -49,12 +49,15 @@
       "OpenAIVec.Execution.response_http_attempt_bound",
       "OpenAIVec.Execution.pack_preserves_order",
       "OpenAIVec.Execution.embedding_requests_respect_limits",
-      "OpenAIVec.Execution.invalid_embedding_input_rejects_plan"
+      "OpenAIVec.Execution.invalid_embedding_input_rejects_plan",
+      "OpenAIVec.Integrations.EmbeddingColumns.read_packFrom",
+      "OpenAIVec.Integrations.EmbeddingColumns.row_ends_in_buffer"
     ],
     "evidence": [
       "tests/core/test_transport_retry.py",
       "tests/core/test_validation_retry_options.py",
-      "tests/core/test_embedding_limits.py"
+      "tests/core/test_embedding_limits.py",
+      "tests/core/test_integrations_conformance.py"
     ]
   },
   {

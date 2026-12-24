@@ -54,6 +54,17 @@ conversion, thread execution of `collect()`, and repeated cancellation during
 drain. Run the same Polars tests on Python 3.11 with `--with 'polars==1.32.3'`
 to check the floor.
 
+For embedding output columns ([#296](https://github.com/microsoft/openaivec/issues/296)),
+`Integrations.EmbeddingColumns` models the running offset and validity of
+each row. `read_packFrom` reconstructs rows in order and distinguishes null
+rows from present empty vectors. `row_ends_in_buffer` bounds all row ends
+with respect to the value buffer. The fixture uses exact integers in place
+of floats; the comparisons call the Polars accessors and DuckDB Arrow UDF,
+check their actual types and values, and observe request deduplication
+through a fake HTTP transport. Neither Lean proof measures allocation or
+compares floating-point rounding; the no-boxing regression and the
+`benchmarks/embedding_materialization.py` measurements are separate evidence.
+
 The replay target is `Verify`, which imports every model module. The `--fresh`
 mode checks it and its transitive imports from an empty kernel environment.
 This also avoids the intermittent native process crash observed on macOS
