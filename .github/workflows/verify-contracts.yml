@@ -1,0 +1,90 @@
+name: Verify Lean contracts
+
+on:
+  workflow_call:
+    inputs:
+      revision:
+        description: "Full commit SHA to verify"
+        required: true
+        type: string
+    outputs:
+      revision:
+        description: "Checked-out commit verified by Lean and Python"
+        value: ${{ jobs.verify.outputs.revision }}
+      evidence_id:
+        description: "Artifact ID of audit, replay, and conformance evidence"
+        value: ${{ jobs.verify.outputs.evidence_id }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      revision: ${{ steps.verify.outputs.revision }}
+      evidence_id: ${{ steps.upload.outputs.artifact-id }}
+    env:
+      REVISION: ${{ inputs.revision }}
+
+    steps:
+      - name: Checkout workflow tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow-source
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Checkout exact verification target
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.revision }}
+          path: source
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Install uv and Python 3.11
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          working-directory: source
+          python-version: "3.11"
+
+      - name: Install pinned Lean toolchain
+        working-directory: source
+        run: |
+          set -euo pipefail
+          toolchain="$(cat formal/lean-toolchain)"
+          test "$toolchain" = "leanprover/lean4:v4.36.0"
+          version="${toolchain#leanprover/lean4:v}"
+          release="lean-${version}-linux"
+          archive="$RUNNER_TEMP/$release.tar.zst"
+          curl --fail --location --retry 3 \
+            "https://github.com/leanprover/lean4/releases/download/v${version}/$release.tar.zst" \
+            --output "$archive"
+          echo "2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb  $archive" | sha256sum --check
+          tar --zstd -xf "$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$release/bin" >> "$GITHUB_PATH"
+
+      - name: Install locked verification and notebook dependencies
+        working-directory: source
+        run: uv sync --locked --python 3.11 --all-extras --dev --group docs
+
+      - name: Build, audit and replay Lean; require Python comparisons
+        id: verify
+        working-directory: source
+        run: |
+          set -euo pipefail
+          bash ../workflow-source/.github/scripts/verify-contracts.sh "$REVISION" "$RUNNER_TEMP/verified-contracts"
+          printf 'revision=%s\n' "$REVISION" >> "$GITHUB_OUTPUT"
+
+      - name: Save verification evidence
+        id: upload
+        if: ${{ !cancelled() && steps.verify.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-contracts
+          path: ${{ runner.temp }}/verified-contracts
+          if-no-files-found: error

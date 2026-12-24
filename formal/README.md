@@ -1,7 +1,9 @@
 # Lean contract models
 
-The documentation workflow builds and audits the Lean models, compares selected
-Lean-generated cases with Python, and runs a strict MkDocs build. Its generated
+The documentation and PyPI workflows call the same read-only verification
+workflow. It builds and audits the Lean models, performs fresh kernel replay,
+and compares selected Lean-generated cases with Python at the requested commit.
+The documentation workflow then runs a strict MkDocs build. Its generated
 [Contract verification page](https://microsoft.github.io/openaivec/verification/)
 links published documents and notebooks to the model theorems and implementation
 tests. Edit the source inventory in [coverage.json](coverage.json) when adding or
@@ -13,31 +15,24 @@ your path, run these commands from the repository root:
 
 ```bash
 set -euo pipefail
-uv sync --frozen --group docs --extra polars
-export GITHUB_SHA="$(git rev-parse HEAD)"
-export OPENAIVEC_THEOREM_REPORT="$PWD/formal/.lake/theorems.json"
-export OPENAIVEC_EXECUTION_CONFORMANCE="$PWD/formal/.lake/execution.json"
-export OPENAIVEC_INTEGRATIONS_CONFORMANCE="$PWD/formal/.lake/integrations.json"
-export OPENAIVEC_TASK_CONFORMANCE="$PWD/formal/.lake/tasks.json"
-export OPENAIVEC_CONTRACT_CASES="$PWD/formal/.lake/cases.json"
-(
-  cd formal
-  lake build OpenAIVec Verify
-  lake env lean -DwarningAsError=true Verify.lean
-  lake env leanchecker --fresh -v Verify
-)
-uv run --frozen --group docs --extra polars python -m formal.check_contracts
-python3 formal/render_docs.py "$OPENAIVEC_THEOREM_REPORT" --evidence formal/.lake/verified-contracts.json
-uv run --frozen --group docs --extra polars mkdocs build --strict -d site
+uv sync --locked --python 3.11 --all-extras --dev --group docs
+work="$(mktemp -d)"
+bash .github/scripts/verify-contracts.sh "$(git rev-parse HEAD)" "$work/contracts"
+uv sync --locked --python 3.11 --group docs --extra polars
+python3 formal/render_docs.py "$work/contracts/theorems.json" --evidence "$work/contracts/verified-contracts.json"
+uv run --locked --group docs --extra polars mkdocs build --strict -d site
 ```
 
 [Required.lean](Required.lean) and [Verify.lean](Verify.lean) pin critical theorem
 types, declaration kinds and defining modules. Review the meaning of the referenced
 definitions separately. [requirements.json](requirements.json) connects each
 implementation comparison to its issue, checked statements, source, pytest node
-and expected case IDs. The docs job rejects skipped tests and missing cases.
-It publishes the outcomes and revision in the `verified-contracts` artifact.
-The regular pytest suite skips generated comparisons when fixtures are absent.
+and expected case IDs. Verification rejects skipped tests and missing cases,
+and retains the Lean and Python logs, theorem audit, generated cases, and
+revision-specific results in the `verified-contracts` artifact. The regular
+pytest suite skips generated comparisons when fixtures are absent. The
+[Release and CI glossary](../docs/contributor-guide.md#release-and-ci-glossary)
+defines the evidence and its role in the release gate.
 
 For Polars, the model treats source row data, schema inspection, SDK replies,
 and value conversion as boundary inputs. `singletonBatches` represents

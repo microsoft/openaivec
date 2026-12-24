@@ -2,6 +2,8 @@ name: uv pytest
 
 on:
   pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
@@ -54,7 +56,72 @@ jobs:
         run: uv run --locked ty check --output-format github
 
       - name: Run deterministic tests
-        run: uv run pytest -m "not slow and not requires_api"
+        id: deterministic
+        env:
+          PYTHON_DOTENV_DISABLED: "1"
+        run: |
+          mkdir "$RUNNER_TEMP/python-coverage"
+          uv run --locked --all-extras python -m coverage run -m pytest -m "not slow and not requires_api" \
+            --junitxml="$RUNNER_TEMP/python-coverage/pytest.xml"
+
+      - name: Summarize line and branch coverage
+        if: ${{ !cancelled() && steps.deterministic.outcome != 'skipped' }}
+        env:
+          REPORTS: ${{ runner.temp }}/python-coverage
+        run: |
+          set -euo pipefail
+          uv run --locked --all-extras python -m coverage json -o "$REPORTS/coverage.json"
+          python3 .github/scripts/python-coverage-summary.py "$REPORTS/coverage.json" "$REPORTS/pytest.xml" \
+            | tee "$REPORTS/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save coverage for comparison
+        if: ${{ !cancelled() && steps.deterministic.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-coverage-${{ github.sha }}
+          path: ${{ runner.temp }}/python-coverage
+          if-no-files-found: error
+
+  runtime-minima:
+    name: Python 3.11 runtime minima (${{ matrix.profile }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [core, polars, spark]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv and Python 3.11
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.11"
+
+      - name: Resolve and exercise minimum runtime dependencies
+        id: minima
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          set -euo pipefail
+          if [ "$PROFILE" = spark ]; then
+            export JAVA_HOME="${JAVA_HOME_17_X64:?Java 17 is required for the Spark minimum}"
+          fi
+          python3 .github/scripts/runtime_minima.py "$PROFILE" "$RUNNER_TEMP/runtime-minima" \
+            2>&1 | tee "$RUNNER_TEMP/runtime-minima.log"
+
+      - name: Save dependency versions and phase results
+        if: ${{ !cancelled() && steps.minima.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runtime-minima-${{ matrix.profile }}-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/runtime-minima/
+            ${{ runner.temp }}/runtime-minima.log
+          if-no-files-found: error
 
   integration:
     if: github.event_name == 'workflow_dispatch'

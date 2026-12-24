@@ -23,27 +23,25 @@ permissions:
   contents: read
 
 jobs:
-  validate:
+  resolve:
     runs-on: ubuntu-latest
-    environment: integration
-    strategy:
-      fail-fast: true
-      matrix:
-        python-version: ["3.11", "3.12"]
+    outputs:
+      tag: ${{ steps.ref.outputs.tag }}
+      revision: ${{ steps.ref.outputs.revision }}
     env:
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
       EXPECTED_COMMIT: ${{ inputs.expected_commit || github.sha }}
 
     steps:
-      - name: Checkout tagged commit
+      - name: Checkout workflow event revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           fetch-tags: true
-          ref: ${{ inputs.release_tag || github.sha }}
+          persist-credentials: false
 
-      - name: Verify tag points to checked-out commit
+      - name: Resolve release tag
+        id: ref
         run: |
           set -euo pipefail
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -54,8 +52,27 @@ jobs:
             test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
             test "$GITHUB_REF" = "refs/heads/main"
           fi
-          test "$(git rev-list -n 1 "refs/tags/$RELEASE_TAG")" = "$EXPECTED_COMMIT"
-          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          revision="$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")"
+          test "$revision" = "$EXPECTED_COMMIT"
+          printf 'tag=%s\nrevision=%s\n' "$RELEASE_TAG" "$revision" >> "$GITHUB_OUTPUT"
+
+  validate:
+    needs: resolve
+    runs-on: ubuntu-latest
+    environment: integration
+    strategy:
+      fail-fast: true
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          ref: ${{ needs.resolve.outputs.revision }}
+          persist-credentials: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -70,69 +87,134 @@ jobs:
 
       - name: Lint and type check
         run: |
-          uv run ruff check .
-          uv run --locked ty check --output-format github
+          set -euo pipefail
+          uv run --no-sync ruff check .
+          uv run --no-sync ty check --output-format github
 
       - name: Run full suite
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
+          set -euo pipefail
           test -n "$OPENAI_API_KEY"
-          uv run pytest
+          uv run --no-sync pytest
 
-      - name: Validate distribution
-        if: matrix.python-version == '3.11'
-        run: uv build
+  verify-contracts:
+    needs: resolve
+    uses: ./.github/workflows/verify-contracts.yml
+    with:
+      revision: ${{ needs.resolve.outputs.revision }}
 
-  build-and-publish:
-    needs: validate
+  package:
+    needs: [resolve, validate, verify-contracts]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    env:
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      EXPECTED_COMMIT: ${{ needs.resolve.outputs.revision }}
+
+    steps:
+      - name: Checkout workflow tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow-source
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Require successful Python and Lean verification for the release commit
+        env:
+          VALIDATION_RESULT: ${{ needs.validate.result }}
+          VERIFICATION_RESULT: ${{ needs.verify-contracts.result }}
+          VERIFICATION_REVISION: ${{ needs.verify-contracts.outputs.revision }}
+          VERIFICATION_ARTIFACT: ${{ needs.verify-contracts.outputs.evidence_id }}
+        run: |
+          set -euo pipefail
+          python3 workflow-source/.github/scripts/release_artifacts.py gate "$EXPECTED_COMMIT" \
+            "$VALIDATION_RESULT" "$VERIFICATION_RESULT" "$VERIFICATION_REVISION" "$VERIFICATION_ARTIFACT"
+
+      - name: Checkout release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          ref: ${{ needs.resolve.outputs.revision }}
+          path: source
+          persist-credentials: false
+
+      - name: Install uv and Python 3.11
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.11"
+
+      - name: Build once and smoke-test both distributions
+        working-directory: source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          payload="$RUNNER_TEMP/release-package"
+          uv build --python 3.11 --out-dir "$payload/dist"
+          python3 ../workflow-source/.github/scripts/release_artifacts.py smoke "$payload" \
+            "$RELEASE_TAG" "$EXPECTED_COMMIT"
+
+      - name: Store the smoke-tested distributions and digest receipt
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-distributions-${{ needs.resolve.outputs.revision }}
+          path: ${{ runner.temp }}/release-package
+          if-no-files-found: error
+
+  publish:
+    needs: [resolve, package]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
       contents: write
       id-token: write
     env:
-      RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
-      EXPECTED_COMMIT: ${{ inputs.expected_commit || github.sha }}
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      EXPECTED_COMMIT: ${{ needs.resolve.outputs.revision }}
 
     steps:
-      - name: Checkout tagged commit
+      - name: Checkout workflow tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow-source
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Checkout release commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           fetch-tags: true
-          ref: ${{ inputs.release_tag || github.ref }}
+          ref: ${{ needs.resolve.outputs.revision }}
+          path: source
+          persist-credentials: false
 
-      - name: Verify tag points to tested commit
+      - name: Verify the tag still points to the tested commit
+        working-directory: source
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          [[ "$EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]
-          test "$(git rev-list -n 1 "refs/tags/$RELEASE_TAG")" = "$EXPECTED_COMMIT"
+          test "$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")" = "$EXPECTED_COMMIT"
           test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-
-      - name: Set up Python
-        run: uv python install 3.11
-
-      - name: Install dependencies via uv
-        run: uv sync --locked --all-extras --dev
-
-      - name: Build with uv
-        run: uv build
-
-      - name: Verify distribution version
+      - name: Require a package artifact from this run
+        env:
+          PACKAGE_ARTIFACT: ${{ needs.package.outputs.artifact_id }}
         run: |
-          set -euo pipefail
-          version="${RELEASE_TAG#v}"
-          # uv build can create dist/.gitignore alongside the two distributions.
-          test "$(find dist -maxdepth 1 -type f ! -name '.gitignore' | wc -l)" -eq 2
-          wheel="dist/openaivec-${version}-py3-none-any.whl"
-          sdist="dist/openaivec-${version}.tar.gz"
-          test -f "$wheel"
-          test -f "$sdist"
-          unzip -p "$wheel" "openaivec-${version}.dist-info/METADATA" | grep -qx "Version: $version"
-          tar -xOf "$sdist" "openaivec-${version}/PKG-INFO" | grep -qx "Version: $version"
+          [[ "$PACKAGE_ARTIFACT" =~ ^[0-9]+$ ]]
+
+      - name: Download the smoke-tested artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.package.outputs.artifact_id }}
+          path: release-package
+          merge-multiple: true
 
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -140,30 +222,41 @@ jobs:
       - name: Sign artifacts with cosign (OIDC)
         run: |
           set -euo pipefail
-          ls -la dist
+          python3 workflow-source/.github/scripts/release_artifacts.py verify release-package \
+            "$RELEASE_TAG" "$EXPECTED_COMMIT"
           mkdir -p signatures
-          for f in dist/*; do
-            if [ -f "$f" ]; then
-              base="$(basename "$f")"
-              cosign sign-blob --yes \
-                --bundle "signatures/${base}.bundle.json" \
-                "$f"
-            fi
+          for f in release-package/dist/*.whl release-package/dist/*.tar.gz; do
+            base="$(basename "$f")"
+            cosign sign-blob --yes \
+              --bundle "signatures/${base}.bundle.json" \
+              "$f"
           done
+
+      - name: Verify distribution bytes before PyPI upload
+        run: |
+          python3 workflow-source/.github/scripts/release_artifacts.py verify release-package \
+            "$RELEASE_TAG" "$EXPECTED_COMMIT"
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: release-package/dist/
+
+      - name: Verify distribution bytes before GitHub Release upload
+        run: |
+          python3 workflow-source/.github/scripts/release_artifacts.py verify release-package \
+            "$RELEASE_TAG" "$EXPECTED_COMMIT" --after-pypi
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
-          tag_name: ${{ inputs.release_tag || github.ref_name }}
-          target_commitish: ${{ inputs.expected_commit || github.sha }}
+          tag_name: ${{ needs.resolve.outputs.tag }}
+          target_commitish: ${{ needs.resolve.outputs.revision }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
-            dist/*.whl
-            dist/*.tar.gz
+            release-package/dist/*.whl
+            release-package/dist/*.tar.gz
             signatures/*.bundle.json
 
       - name: Remove mismatched assets from an incomplete release
@@ -193,7 +286,7 @@ jobs:
           for attempt in {1..6}; do
             assets="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')"
             missing=()
-            for artifact in dist/*.whl dist/*.tar.gz signatures/*.bundle.json; do
+            for artifact in release-package/dist/*.whl release-package/dist/*.tar.gz signatures/*.bundle.json; do
               name="$(basename "$artifact")"
               if ! grep -Fxq "$name" <<< "$assets"; then
                 missing+=("$name")
