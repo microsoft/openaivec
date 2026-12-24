@@ -35,7 +35,7 @@ jobs:
         run: uv python install 3.11
 
       - name: Install dependencies via uv
-        run: uv sync --locked --all-extras --dev
+        run: uv sync --locked --python 3.11 --all-extras --dev
 
       - name: Validate Excel support consent gate
         run: |
@@ -59,9 +59,13 @@ jobs:
         id: deterministic
         env:
           PYTHON_DOTENV_DISABLED: "1"
+          PYSPARK_PYTHON: ${{ github.workspace }}/.venv/bin/python
         run: |
+          set -euo pipefail
+          export JAVA_HOME="${JAVA_HOME_17_X64:?Java 17 is required for offline Spark tests}"
+          test -x "$PYSPARK_PYTHON"
           mkdir "$RUNNER_TEMP/python-coverage"
-          uv run --locked --all-extras python -m coverage run -m pytest -m "not slow and not requires_api" \
+          uv run --locked --python 3.11 --all-extras python -m coverage run -m pytest -m "not slow and not requires_api" \
             --junitxml="$RUNNER_TEMP/python-coverage/pytest.xml"
 
       - name: Summarize line and branch coverage
@@ -70,7 +74,7 @@ jobs:
           REPORTS: ${{ runner.temp }}/python-coverage
         run: |
           set -euo pipefail
-          uv run --locked --all-extras python -m coverage json -o "$REPORTS/coverage.json"
+          uv run --locked --python 3.11 --all-extras python -m coverage json -o "$REPORTS/coverage.json"
           python3 .github/scripts/python-coverage-summary.py "$REPORTS/coverage.json" "$REPORTS/pytest.xml" \
             | tee "$REPORTS/summary.md" >> "$GITHUB_STEP_SUMMARY"
 

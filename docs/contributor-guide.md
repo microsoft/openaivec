@@ -81,12 +81,17 @@ on Linux x86-64, Python 3.11, and coverage.py 7.18.0 was **94.2% line coverage**
 (4,232/4,491) and **86.1% branch coverage** (1,081/1,256). This is a comparison
 point, not a threshold.
 
+For the offline Spark tests, CI uses Java 17 and the locked Python interpreter
+for both driver and worker. Select Java 17 in `JAVA_HOME` to reproduce them
+locally.
+
 ```bash
 uv sync --locked --python 3.11 --all-extras --dev
 reports="$(mktemp -d)"
-PYTHON_DOTENV_DISABLED=1 uv run --locked --all-extras python -m coverage run \
+PYSPARK_PYTHON="$PWD/.venv/bin/python" PYTHON_DOTENV_DISABLED=1 \
+  uv run --locked --python 3.11 --all-extras python -m coverage run \
   -m pytest -m "not slow and not requires_api" --junitxml="$reports/pytest.xml"
-uv run --locked --all-extras python -m coverage json -o "$reports/coverage.json"
+uv run --locked --python 3.11 --all-extras python -m coverage json -o "$reports/coverage.json"
 python3 .github/scripts/python-coverage-summary.py "$reports/coverage.json" "$reports/pytest.xml"
 ```
 
