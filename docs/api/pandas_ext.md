@@ -13,8 +13,12 @@ parsed response occupies its original position.
 Arrow-backed fixed-size lists of `float32` values. An empty input returns an
 empty object-dtype Series. Embeddings require non-empty text per input.
 `Series.ai.count_tokens()` requires text and uses the configured tokenizer.
-`DataFrame.ai.similarity(left, right)` computes cosine similarity per row and
-returns `NaN` if either vector has zero norm.
+`DataFrame.ai.similarity(left, right)` computes cosine similarity per row,
+preserving the index. Both columns must contain one-dimensional numeric vectors
+with the same number of coordinates in every row, including when stored as Arrow
+fixed-size or variable-length lists. Dimensions that do not match raise
+`ValueError`. The result is empty for empty input and `NaN` for a pair with a
+zero-norm vector. Integer inputs are promoted to floating point before arithmetic.
 
 `Series.ai.extract()` expands dicts and Pydantic models into columns, prefixes
 the field names when the Series has a non-empty name, and preserves the index.
