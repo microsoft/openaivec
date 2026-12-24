@@ -96,7 +96,7 @@ Detailed documentation for all components:
 
 🔗 **[Main Package](api/main.md)** - Core classes (BatchResponses, BatchEmbeddings, FewShotPromptBuilder)  
 🔗 **[pandas_ext](api/pandas_ext.md)** - Pandas Series and DataFrame extensions  
-🔗 **[polars_ext](api/polars_ext.md)** - Polars DataFrame and LazyFrame extensions<br>
+🔗 **[polars_ext](api/polars_ext.md)** - Polars DataFrame, LazyFrame, and Series extensions<br>
 🔗 **[spark_ext](api/spark_ext.md)** - Apache Spark UDF builders  
 🔗 **[task](api/task.md)** - Pre-built task modules for NLP and customer support
 

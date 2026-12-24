@@ -1,4 +1,4 @@
-"""Register ``.ai`` and ``.aio`` operations on Polars DataFrame and LazyFrame."""
+"""Register ``.ai`` and ``.aio`` operations on Polars DataFrame, LazyFrame, and Series."""
 
 from asyncio import to_thread
 from collections.abc import Awaitable, Callable
@@ -174,10 +174,15 @@ class _PreparedFrame:
 
 @dataclass(frozen=True)
 class _FrameOperations:
-    _frame: pl.DataFrame | pl.LazyFrame
+    _source: pl.DataFrame | pl.LazyFrame | pl.Series
 
     def _prepare(self, column: str, output: str) -> _PreparedFrame:
-        frame = self._frame.collect() if isinstance(self._frame, pl.LazyFrame) else self._frame
+        if isinstance(self._source, pl.Series):
+            frame = _series_frame(self._source)
+        elif isinstance(self._source, pl.LazyFrame):
+            frame = self._source.collect()
+        else:
+            frame = self._source
         if column not in frame.columns:
             raise ValueError(f"Polars input column {column!r} is missing")
         if output in frame.columns:
@@ -641,13 +646,499 @@ class _LazyFrameAIO(_AsyncFrameOperations):
     collect_embeddings = _AsyncFrameOperations._embeddings
 
 
+_SERIES_INPUT_COLUMN = "__openaivec_series_input__"
+_SERIES_OUTPUT_COLUMN = "__openaivec_series_output__"
+
+
+def _series_frame(series: pl.Series) -> pl.DataFrame:
+    return pl.DataFrame({_SERIES_INPUT_COLUMN: series})
+
+
+def _series_output(frame: pl.DataFrame, name: str) -> pl.Series:
+    return frame.get_column(_SERIES_OUTPUT_COLUMN).alias(name)
+
+
+@dataclass(frozen=True)
+class _SeriesOperations:
+    _series: pl.Series
+
+    def _validate_series_args(self, output: str | None, api_kwargs: dict[str, Any]) -> str:
+        if "column" in api_kwargs:
+            raise TypeError("Polars Series methods do not accept a column argument")
+        if output is None:
+            return self._series.name
+        if not isinstance(output, str):
+            raise TypeError("output must be a string series name")
+        return output
+
+
+@dataclass(frozen=True)
+class _SyncSeriesOperations(_SeriesOperations):
+    def _responses(
+        self,
+        instructions: str,
+        *,
+        output: str | None,
+        response_format: type[str] | type[BaseModel],
+        batch_size: int | None,
+        show_progress: bool,
+        max_validation_retries: int,
+        retry_policy: RetryPolicy | None,
+        api_kwargs: dict[str, Any],
+    ) -> pl.Series:
+        name = self._validate_series_args(output, api_kwargs)
+        frame = _SyncFrameOperations(self._series)._responses(
+            _SERIES_INPUT_COLUMN,
+            instructions,
+            output=_SERIES_OUTPUT_COLUMN,
+            response_format=response_format,
+            batch_size=batch_size,
+            show_progress=show_progress,
+            max_validation_retries=max_validation_retries,
+            retry_policy=retry_policy,
+            **api_kwargs,
+        )
+        return _series_output(frame, name)
+
+    def _task(
+        self,
+        task: PreparedTask[_Response],
+        *,
+        output: str | None,
+        batch_size: int | None,
+        show_progress: bool,
+        max_validation_retries: int,
+        retry_policy: RetryPolicy | None,
+        api_kwargs: dict[str, Any],
+    ) -> pl.Series:
+        instructions, response_format = _task_args(task)
+        return self._responses(
+            instructions,
+            output=output,
+            response_format=response_format,
+            batch_size=batch_size,
+            show_progress=show_progress,
+            max_validation_retries=max_validation_retries,
+            retry_policy=retry_policy,
+            api_kwargs=api_kwargs,
+        )
+
+    def _embeddings(
+        self,
+        *,
+        output: str | None,
+        batch_size: int | None,
+        show_progress: bool,
+        limits: EmbeddingLimits | None,
+        retry_policy: RetryPolicy | None,
+        api_kwargs: dict[str, Any],
+    ) -> pl.Series:
+        name = self._validate_series_args(output, api_kwargs)
+        frame = _SyncFrameOperations(self._series)._embeddings(
+            _SERIES_INPUT_COLUMN,
+            output=_SERIES_OUTPUT_COLUMN,
+            batch_size=batch_size,
+            show_progress=show_progress,
+            limits=limits,
+            retry_policy=retry_policy,
+            **api_kwargs,
+        )
+        return _series_output(frame, name)
+
+
+@dataclass(frozen=True)
+class _AsyncSeriesOperations(_SeriesOperations):
+    async def _responses(
+        self,
+        instructions: str,
+        *,
+        output: str | None,
+        response_format: type[str] | type[BaseModel],
+        batch_size: int | None,
+        max_concurrency: int,
+        show_progress: bool,
+        max_validation_retries: int,
+        retry_policy: RetryPolicy | None,
+        api_kwargs: dict[str, Any],
+    ) -> pl.Series:
+        name = self._validate_series_args(output, api_kwargs)
+        frame = await _AsyncFrameOperations(self._series)._responses(
+            _SERIES_INPUT_COLUMN,
+            instructions,
+            output=_SERIES_OUTPUT_COLUMN,
+            response_format=response_format,
+            batch_size=batch_size,
+            max_concurrency=max_concurrency,
+            show_progress=show_progress,
+            max_validation_retries=max_validation_retries,
+            retry_policy=retry_policy,
+            **api_kwargs,
+        )
+        return await to_thread(_series_output, frame, name)
+
+    async def _task(
+        self,
+        task: PreparedTask[_Response],
+        *,
+        output: str | None,
+        batch_size: int | None,
+        max_concurrency: int,
+        show_progress: bool,
+        max_validation_retries: int,
+        retry_policy: RetryPolicy | None,
+        api_kwargs: dict[str, Any],
+    ) -> pl.Series:
+        instructions, response_format = _task_args(task)
+        return await self._responses(
+            instructions,
+            output=output,
+            response_format=response_format,
+            batch_size=batch_size,
+            max_concurrency=max_concurrency,
+            show_progress=show_progress,
+            max_validation_retries=max_validation_retries,
+            retry_policy=retry_policy,
+            api_kwargs=api_kwargs,
+        )
+
+    async def _embeddings(
+        self,
+        *,
+        output: str | None,
+        batch_size: int | None,
+        max_concurrency: int,
+        show_progress: bool,
+        limits: EmbeddingLimits | None,
+        retry_policy: RetryPolicy | None,
+        api_kwargs: dict[str, Any],
+    ) -> pl.Series:
+        name = self._validate_series_args(output, api_kwargs)
+        frame = await _AsyncFrameOperations(self._series)._embeddings(
+            _SERIES_INPUT_COLUMN,
+            output=_SERIES_OUTPUT_COLUMN,
+            batch_size=batch_size,
+            max_concurrency=max_concurrency,
+            show_progress=show_progress,
+            limits=limits,
+            retry_policy=retry_policy,
+            **api_kwargs,
+        )
+        return await to_thread(_series_output, frame, name)
+
+
+@dataclass(frozen=True)
+class _SeriesAI(_SyncSeriesOperations):
+    """Run synchronous inference on a ``pl.Series`` via ``series.ai``.
+
+    Import ``openaivec.polars_ext`` to register the namespace. Each method
+    returns a new ``pl.Series`` with the original row order and null positions
+    preserved, using the same batching, caching, and conversion rules as
+    ``DataFrame.ai``. Use a String or Null series as the input; do not pass
+    ``column``.
+    """
+
+    def responses(
+        self,
+        instructions: str,
+        *,
+        output: str | None = None,
+        response_format: type[str] | type[BaseModel] = str,
+        batch_size: int | None = None,
+        show_progress: bool = True,
+        max_validation_retries: int = 3,
+        retry_policy: RetryPolicy | None = None,
+        **api_kwargs: Any,
+    ) -> pl.Series:
+        """Return text or structured responses for one string series.
+
+        Null inputs and ``None`` results from the Responses core produce null
+        outputs. Zero rows or all-null inputs still produce a typed output
+        series without resolving a client.
+
+        Args:
+            instructions (str): System instructions for the Responses API.
+            output (str | None): Name of the returned series; None uses the input series name.
+            response_format (type[str] | type[BaseModel]): Text or a supported Pydantic response model.
+            batch_size (int | None): Cache batch size. None auto-tunes; a positive integer
+                fixes the size and a nonpositive integer selects all remaining inputs.
+            show_progress (bool): Show progress in notebook environments.
+            max_validation_retries (int): Additional validation corrections; 0 disables them.
+            retry_policy (RetryPolicy | None): Transport retry policy; None preserves SDK retries.
+            **api_kwargs (Any): Additional Responses SDK options, subject to the core's protected fields.
+
+        Returns:
+            pl.Series: A new series in the original row order, with String dtype for
+                ``str`` or Struct dtype for a response model.
+
+        Raises:
+            TypeError: If argument types, the input dtype, or the response format are unsupported.
+            ValueError: If the validation retry count is negative or an API option is protected.
+        """
+        return self._responses(
+            instructions,
+            output=output,
+            response_format=response_format,
+            batch_size=batch_size,
+            show_progress=show_progress,
+            max_validation_retries=max_validation_retries,
+            retry_policy=retry_policy,
+            api_kwargs=api_kwargs,
+        )
+
+    def task(
+        self,
+        task: PreparedTask[_Response],
+        *,
+        output: str | None = None,
+        batch_size: int | None = None,
+        show_progress: bool = True,
+        max_validation_retries: int = 3,
+        retry_policy: RetryPolicy | None = None,
+        **api_kwargs: Any,
+    ) -> pl.Series:
+        """Return responses using a prepared task's instructions and format.
+
+        Null inputs and ``None`` results from the Responses core produce null
+        outputs. No inference client is resolved for zero rows or all-null inputs.
+
+        Args:
+            task (PreparedTask): Instructions and response format for this operation.
+            output (str | None): Name of the returned series; None uses the input series name.
+            batch_size (int | None): Cache batch size. None auto-tunes; a positive integer
+                fixes the size and a nonpositive integer selects all remaining inputs.
+            show_progress (bool): Show progress in notebook environments.
+            max_validation_retries (int): Additional validation corrections; 0 disables them.
+            retry_policy (RetryPolicy | None): Transport retry policy; None preserves SDK retries.
+            **api_kwargs (Any): Additional Responses SDK options, subject to the core's protected fields.
+
+        Returns:
+            pl.Series: A new series in the original row order, with String or
+                Struct dtype determined by the task's response format.
+
+        Raises:
+            TypeError: If argument types, the input dtype, or the task's response format are unsupported.
+            ValueError: If the validation retry count is negative or an API option is protected.
+        """
+        return self._task(
+            task,
+            output=output,
+            batch_size=batch_size,
+            show_progress=show_progress,
+            max_validation_retries=max_validation_retries,
+            retry_policy=retry_policy,
+            api_kwargs=api_kwargs,
+        )
+
+    def embeddings(
+        self,
+        *,
+        output: str | None = None,
+        batch_size: int | None = None,
+        show_progress: bool = True,
+        limits: EmbeddingLimits | None = None,
+        retry_policy: RetryPolicy | None = None,
+        **api_kwargs: Any,
+    ) -> pl.Series:
+        """Return float32 embeddings for one string series.
+
+        Null inputs produce null outputs. Zero rows or all-null inputs still
+        produce a typed output series without resolving a client. The embedding
+        core rejects empty strings instead of treating them as nulls.
+
+        Args:
+            output (str | None): Name of the returned series; None uses the input series name.
+            batch_size (int | None): Cache batch size. None auto-tunes; a positive integer
+                fixes the size and a nonpositive integer selects all remaining inputs.
+            show_progress (bool): Show progress in notebook environments.
+            limits (EmbeddingLimits | None): Provider item and token limits; None uses core defaults.
+            retry_policy (RetryPolicy | None): Transport retry policy; None preserves SDK retries.
+            **api_kwargs (Any): Additional Embeddings SDK options, such as ``dimensions``.
+
+        Returns:
+            pl.Series: A new series in the original row order with List(Float32)
+                dtype regardless of embedding dimension.
+
+        Raises:
+            TypeError: If argument types or the input dtype are unsupported.
+            ValueError: If an API option is protected, or an input is empty or
+                exceeds its effective token limit.
+        """
+        return self._embeddings(
+            output=output,
+            batch_size=batch_size,
+            show_progress=show_progress,
+            limits=limits,
+            retry_policy=retry_policy,
+            api_kwargs=api_kwargs,
+        )
+
+
+@dataclass(frozen=True)
+class _SeriesAIO(_AsyncSeriesOperations):
+    """Run asynchronous inference on a ``pl.Series`` via ``series.aio``.
+
+    Await each method to get a new ``pl.Series``. Use a String or Null series
+    as the input; do not pass ``column``. After local argument checks, series
+    preparation and output construction run in a worker thread. Inference uses
+    the configured async client on the event loop.
+    """
+
+    async def responses(
+        self,
+        instructions: str,
+        *,
+        output: str | None = None,
+        response_format: type[str] | type[BaseModel] = str,
+        batch_size: int | None = None,
+        max_concurrency: int = 8,
+        show_progress: bool = True,
+        max_validation_retries: int = 3,
+        retry_policy: RetryPolicy | None = None,
+        **api_kwargs: Any,
+    ) -> pl.Series:
+        """Return text or structured responses using the configured async client.
+
+        Await the new series. Null inputs and ``None`` results from the Responses
+        core produce null outputs. No inference client is resolved for zero rows
+        or all-null inputs.
+
+        Args:
+            instructions (str): System instructions for the Responses API.
+            output (str | None): Name of the returned series; None uses the input series name.
+            response_format (type[str] | type[BaseModel]): Text or a supported Pydantic response model.
+            batch_size (int | None): Cache batch size. None auto-tunes; a positive integer
+                fixes the size and a nonpositive integer selects all remaining inputs.
+            max_concurrency (int): Positive cap on concurrent batch workers for this call, not a rate limit.
+            show_progress (bool): Show progress in notebook environments.
+            max_validation_retries (int): Additional validation corrections; 0 disables them.
+            retry_policy (RetryPolicy | None): Transport retry policy; None preserves SDK retries.
+            **api_kwargs (Any): Additional Responses SDK options, subject to the core's protected fields.
+
+        Returns:
+            pl.Series: A new series in the original row order, with String dtype for
+                ``str`` or Struct dtype for a response model.
+
+        Raises:
+            TypeError: If argument types, the input dtype, or the response format are unsupported.
+            ValueError: If the validation retry count is negative, concurrency is less
+                than 1, or an API option is protected.
+        """
+        return await self._responses(
+            instructions,
+            output=output,
+            response_format=response_format,
+            batch_size=batch_size,
+            max_concurrency=max_concurrency,
+            show_progress=show_progress,
+            max_validation_retries=max_validation_retries,
+            retry_policy=retry_policy,
+            api_kwargs=api_kwargs,
+        )
+
+    async def task(
+        self,
+        task: PreparedTask[_Response],
+        *,
+        output: str | None = None,
+        batch_size: int | None = None,
+        max_concurrency: int = 8,
+        show_progress: bool = True,
+        max_validation_retries: int = 3,
+        retry_policy: RetryPolicy | None = None,
+        **api_kwargs: Any,
+    ) -> pl.Series:
+        """Return responses for a prepared task using the configured async client.
+
+        Await the new series. Null inputs and ``None`` results from the Responses
+        core produce null outputs. No inference client is resolved for zero rows
+        or all-null inputs.
+
+        Args:
+            task (PreparedTask): Instructions and response format for this operation.
+            output (str | None): Name of the returned series; None uses the input series name.
+            batch_size (int | None): Cache batch size. None auto-tunes; a positive integer
+                fixes the size and a nonpositive integer selects all remaining inputs.
+            max_concurrency (int): Positive cap on concurrent batch workers for this call, not a rate limit.
+            show_progress (bool): Show progress in notebook environments.
+            max_validation_retries (int): Additional validation corrections; 0 disables them.
+            retry_policy (RetryPolicy | None): Transport retry policy; None preserves SDK retries.
+            **api_kwargs (Any): Additional Responses SDK options, subject to the core's protected fields.
+
+        Returns:
+            pl.Series: A new series in the original row order, with String or
+                Struct dtype determined by the task's response format.
+
+        Raises:
+            TypeError: If argument types, the input dtype, or the task's response format are unsupported.
+            ValueError: If the validation retry count is negative, concurrency is less
+                than 1, or an API option is protected.
+        """
+        return await self._task(
+            task,
+            output=output,
+            batch_size=batch_size,
+            max_concurrency=max_concurrency,
+            show_progress=show_progress,
+            max_validation_retries=max_validation_retries,
+            retry_policy=retry_policy,
+            api_kwargs=api_kwargs,
+        )
+
+    async def embeddings(
+        self,
+        *,
+        output: str | None = None,
+        batch_size: int | None = None,
+        max_concurrency: int = 8,
+        show_progress: bool = True,
+        limits: EmbeddingLimits | None = None,
+        retry_policy: RetryPolicy | None = None,
+        **api_kwargs: Any,
+    ) -> pl.Series:
+        """Return float32 embeddings using the configured async client.
+
+        Await the new series. Null inputs produce null outputs. Zero rows or
+        all-null inputs still produce a typed output series without resolving a
+        client. The embedding core rejects empty strings instead of treating
+        them as nulls.
+
+        Args:
+            output (str | None): Name of the returned series; None uses the input series name.
+            batch_size (int | None): Cache batch size. None auto-tunes; a positive integer
+                fixes the size and a nonpositive integer selects all remaining inputs.
+            max_concurrency (int): Positive cap on concurrent batch workers for this call, not a rate limit.
+            show_progress (bool): Show progress in notebook environments.
+            limits (EmbeddingLimits | None): Provider item and token limits; None uses core defaults.
+            retry_policy (RetryPolicy | None): Transport retry policy; None preserves SDK retries.
+            **api_kwargs (Any): Additional Embeddings SDK options, such as ``dimensions``.
+
+        Returns:
+            pl.Series: A new series in the original row order with List(Float32)
+                dtype regardless of embedding dimension.
+
+        Raises:
+            TypeError: If argument types or the input dtype are unsupported.
+            ValueError: If concurrency is less than 1, an API option is protected,
+                or an input is empty or exceeds its effective token limit.
+        """
+        return await self._embeddings(
+            output=output,
+            batch_size=batch_size,
+            max_concurrency=max_concurrency,
+            show_progress=show_progress,
+            limits=limits,
+            retry_policy=retry_policy,
+            api_kwargs=api_kwargs,
+        )
+
+
 _missing = object()
 
 
 def _namespace_in_use(name: str) -> str | None:
-    for frame_type in (pl.DataFrame, pl.LazyFrame):
-        if getattr_static(frame_type, name, _missing) is not _missing:
-            return f"Polars {frame_type.__name__}.{name}"
+    for owner_type in (pl.DataFrame, pl.LazyFrame, pl.Series):
+        if getattr_static(owner_type, name, _missing) is not _missing:
+            return f"Polars {owner_type.__name__}.{name}"
     return None
 
 
@@ -664,6 +1155,8 @@ if _aio_conflict:
 
 pl.api.register_dataframe_namespace("ai")(_DataFrameAI)
 pl.api.register_lazyframe_namespace("ai")(_LazyFrameAI)
+pl.api.register_series_namespace("ai")(_SeriesAI)
 if _aio_conflict is None:
     pl.api.register_dataframe_namespace("aio")(_DataFrameAIO)
     pl.api.register_lazyframe_namespace("aio")(_LazyFrameAIO)
+    pl.api.register_series_namespace("aio")(_SeriesAIO)

@@ -556,16 +556,18 @@
     "id": "POLARS-006",
     "issue": 294,
     "proofs": [
-      "OpenAIVec.Polars.namespace_collision_leaves_both_unchanged",
+      "OpenAIVec.Polars.namespace_collision_leaves_slots_unchanged",
       "OpenAIVec.Polars.free_namespaces_install_together",
       "OpenAIVec.Polars.sync_conflict_aborts_registration",
-      "OpenAIVec.Polars.async_conflict_keeps_sync_registration"
+      "OpenAIVec.Polars.async_conflict_keeps_sync_registration",
+      "OpenAIVec.Polars.async_conflict_as_error_leaves_namespaces_unchanged"
     ],
     "implementation": ["src/openaivec/polars_ext.py", "pyproject.toml"],
     "test": "tests/test_polars.py::test_namespace_registration_against_lean",
     "cases": [
-      "namespace-eager-taken", "namespace-lazy-taken", "namespace-free",
-      "namespace-eager-async-taken", "namespace-lazy-async-taken"
+      "namespace-eager-taken", "namespace-lazy-taken", "namespace-series-taken", "namespace-free",
+      "namespace-eager-async-taken", "namespace-lazy-async-taken", "namespace-series-async-taken",
+      "namespace-series-async-warning-as-error", "namespace-sync-conflict-takes-priority"
     ]
   },
   {

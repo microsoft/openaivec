@@ -12,6 +12,24 @@ from openaivec.pandas_ext._common import _df_rows_to_json_series, _embedding_ser
 from openaivec.task.table import FillNaResponse
 
 
+def _cosine_operand(matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return vectors and norms, rescaling rows whose squares lose range."""
+    with np.errstate(over="ignore", under="ignore"):
+        squared = np.einsum("ij,ij->i", matrix, matrix)
+    limits = np.finfo(matrix.dtype)
+    # Allow for rounding near overflow and subnormal per-coordinate products.
+    unsafe = (squared >= limits.max / 2) | (squared < limits.tiny * matrix.shape[1])
+    if unsafe.any():
+        rows = matrix[unsafe]
+        scale = np.max(np.abs(rows), axis=1, keepdims=True, initial=0)
+        with np.errstate(under="ignore", invalid="ignore"):
+            np.divide(rows, scale, out=rows, where=scale != 0)
+        matrix = matrix.copy()
+        matrix[unsafe] = rows
+        squared[unsafe] = np.einsum("ij,ij->i", rows, rows)
+    return matrix, np.sqrt(squared)
+
+
 @pd.api.extensions.register_dataframe_accessor("ai")
 class OpenAIVecDataFrameAccessor:
     """pandas DataFrame accessor (``.ai``) that adds OpenAI helpers."""
@@ -620,8 +638,10 @@ class OpenAIVecDataFrameAccessor:
         if left.shape != right.shape:
             raise ValueError("Both vector columns must have the same dimensions.")
 
+        left, left_norm = _cosine_operand(left)
+        right, right_norm = _cosine_operand(right)
         numerator = np.einsum("ij,ij->i", left, right)
-        denominator = np.linalg.norm(left, axis=1) * np.linalg.norm(right, axis=1)
+        denominator = left_norm * right_norm
 
         with np.errstate(divide="ignore", invalid="ignore"):
             similarity = np.divide(
