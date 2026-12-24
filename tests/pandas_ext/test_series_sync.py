@@ -8,6 +8,15 @@ from pydantic import BaseModel
 from openaivec import pandas_ext  # noqa: F401 – registers accessors
 
 
+def test_series_extract_zero_name_preserves_existing_column():
+    frame = pd.DataFrame({0: [{"score": 1}], "score": [3]}, index=[42])
+
+    joined = frame.join(frame[0].ai.extract())
+
+    assert joined.loc[42, "0_score"] == 1
+    assert joined.loc[42, "score"] == 3
+
+
 @pytest.mark.requires_api
 class TestSeriesSync:
     def test_series_embeddings(self, sample_dataframe):
