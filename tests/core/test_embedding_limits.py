@@ -185,14 +185,22 @@ def _probe_embeddings(asynchronous, values):
 async def test_mutating_one_embedding_does_not_change_duplicates_or_cache(asynchronous):
     values = {"first": [1.0, 2.0], "second": [3.0, 4.0]}
     embed, create = _probe_embeddings(asynchronous, values)
-    result = await embed(["second", "first", "second"])
+    inputs = ["second", "first", "second"]
+    expected = [values[text] for text in inputs]
 
-    result[0] += 10.0
+    for cache_state in ("cold", "warm"):
+        result = await embed(inputs)
+        assert [row.tolist() for row in result] == expected, cache_state
+        assert all(row.dtype == np.float32 for row in result), cache_state
+
+        result[0] *= 2.0
+        result[1][0] = -1.0
+        result[2][1] = -2.0
+        assert [row.tolist() for row in result] == [[6.0, 8.0], [-1.0, 2.0], [3.0, -2.0]], cache_state
+
     later = await embed(["first", "second"])
-
-    assert [row.tolist() for row in result] == [[13.0, 14.0], values["first"], values["second"]]
     assert [row.tolist() for row in later] == [values["first"], values["second"]]
-    assert all(row.dtype == np.float32 for row in result + later)
+    assert all(row.dtype == np.float32 for row in later)
     create.assert_called_once_with(input=["second", "first"], model="text-embedding-3-small")
 
 

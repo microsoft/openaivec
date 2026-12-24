@@ -20,13 +20,14 @@ it occurs before any registration. Neither `pl.Expr` nor `pl.Series` is extended
 
 | `DataFrame` | `LazyFrame` |
 | --- | --- |
-| `.ai.responses(column, instructions, *, output, response_format=str, ...)` | `.ai.collect_responses(column, instructions, *, output, response_format=str, ...)` |
-| `.ai.task(column, task, *, output, ...)` | `.ai.collect_task(column, task, *, output, ...)` |
-| `.ai.embeddings(column, *, output, ...)` | `.ai.collect_embeddings(column, *, output, ...)` |
+| `.ai.responses` | `.ai.collect_responses` |
+| `.ai.task` | `.ai.collect_task` |
+| `.ai.embeddings` | `.ai.collect_embeddings` |
 
 Use `.ai` for synchronous calls. Use the same method names on `.aio` and
 `await` the result for asynchronous calls. The `.aio` methods also accept
-`max_concurrency`.
+`max_concurrency`. See the [API reference](#api-reference) for signatures,
+parameters, and return types.
 
 Every operation returns a new `pl.DataFrame`, keeping the original columns,
 values, and row order and appending one output column at the end. For `LazyFrame`,
@@ -175,6 +176,87 @@ cancellation rather than returning a partial `DataFrame`. Work already sent to
 the provider and local frame work already running in a worker thread are not
 guaranteed to stop. If cancellation occurs while `collect()` is running,
 there is no subsequent inference for that operation.
+
+## Eager examples
+
+After [configuring an inference client](../authentication.md), use a Pydantic
+response model to add a `Struct` column to a materialized `DataFrame`:
+
+```python
+import polars as pl
+from pydantic import BaseModel
+from openaivec import polars_ext
+
+
+class ReviewSummary(BaseModel):
+    summary: str
+
+
+reviews = pl.DataFrame({"review": ["Great camera", None]})
+summaries = reviews.ai.responses(
+    "review", "Summarize this review.", output="analysis",
+    response_format=ReviewSummary, reasoning={"effort": "none"},
+)
+```
+
+In an async program, await `.aio.embeddings` to add a `List(Float32)` column:
+
+```python
+async def embed_reviews(reviews: pl.DataFrame) -> pl.DataFrame:
+    return await reviews.aio.embeddings(
+        "review", output="embedding", batch_size=32, max_concurrency=4,
+    )
+```
+
+## API reference
+
+### `DataFrame.ai`
+
+::: openaivec.polars_ext._DataFrameAI
+    options:
+      heading_level: 4
+      show_root_heading: false
+      show_root_toc_entry: false
+      show_category_heading: false
+      show_bases: false
+      show_source: false
+      members: [responses, task, embeddings]
+
+### `LazyFrame.ai`
+
+::: openaivec.polars_ext._LazyFrameAI
+    options:
+      heading_level: 4
+      show_root_heading: false
+      show_root_toc_entry: false
+      show_category_heading: false
+      show_bases: false
+      show_source: false
+      members: [collect_responses, collect_task, collect_embeddings]
+
+### `DataFrame.aio`
+
+::: openaivec.polars_ext._DataFrameAIO
+    options:
+      heading_level: 4
+      show_root_heading: false
+      show_root_toc_entry: false
+      show_category_heading: false
+      show_bases: false
+      show_source: false
+      members: [responses, task, embeddings]
+
+### `LazyFrame.aio`
+
+::: openaivec.polars_ext._LazyFrameAIO
+    options:
+      heading_level: 4
+      show_root_heading: false
+      show_root_toc_entry: false
+      show_category_heading: false
+      show_bases: false
+      show_source: false
+      members: [collect_responses, collect_task, collect_embeddings]
 
 ## Glossary
 

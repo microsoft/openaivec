@@ -608,8 +608,9 @@ class OpenAIVecDataFrameAccessor:
                 corresponding rows, preserving the original index.
 
         Raises:
-            ValueError: If rows are not one-dimensional or dimensions differ.
-            TypeError: If columns do not contain real numeric vectors.
+            ValueError: If numeric rows are not one-dimensional or dimensions differ.
+            TypeError: If a name identifies multiple columns, or vector rows or
+                coordinates are null or nonnumeric.
         """
         left_column, right_column = self._obj[col1], self._obj[col2]
         if not isinstance(left_column, pd.Series) or not isinstance(right_column, pd.Series):

@@ -102,6 +102,8 @@ def _embedding_series_to_matrix(series: pd.Series) -> NDArray[np.floating]:
         matrix = flat.to_numpy(zero_copy_only=False).reshape(len(series), dim)
     else:
         rows = [np.asarray(row) for row in series]
+        if any(row.dtype.kind not in "biuf" for row in rows):
+            raise TypeError("Vector coordinates must be real numbers.")
         if any(row.ndim != 1 for row in rows):
             raise ValueError("Each vector row must be one-dimensional.")
         if any(row.size != rows[0].size for row in rows):
