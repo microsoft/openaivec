@@ -408,7 +408,9 @@ class BatchResponses(Generic[ResponseFormat]):
     retry_policy: RetryPolicy | None = None
     limits: ResponseLimits = field(default_factory=ResponseLimits)
     _vectorized_system_message: str = field(init=False)
-    _model_json_schema: dict = field(init=False)
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}(model_name={self.model_name!r}, response_format={self.response_format.__name__})"
 
     @classmethod
     def of(
@@ -780,8 +782,10 @@ class AsyncBatchResponses(Generic[ResponseFormat]):
     retry_policy: RetryPolicy | None = None
     limits: ResponseLimits = field(default_factory=ResponseLimits)
     _vectorized_system_message: str = field(init=False)
-    _model_json_schema: dict = field(init=False)
     _request_semaphore: asyncio.Semaphore = field(init=False, repr=False, compare=False)
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}(model_name={self.model_name!r}, response_format={self.response_format.__name__})"
 
     @classmethod
     def of(

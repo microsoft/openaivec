@@ -19,6 +19,24 @@ _h: Handler = StreamHandler()
 basicConfig(handlers=[_h], level="DEBUG")
 
 
+@pytest.mark.parametrize("wrapper", [BatchResponses, AsyncBatchResponses])
+@pytest.mark.parametrize("use_factory", [False, True])
+@pytest.mark.parametrize("structured", [False, True])
+def test_response_wrapper_repr_before_first_use(wrapper, use_factory, structured):
+    class Summary(BaseModel):
+        text: str
+
+    client = Mock()
+    construct = wrapper.of if use_factory else wrapper
+    kwargs = {"response_format": Summary} if structured else {}
+    responses = construct(client=client, model_name="test", system_message="Summarize", **kwargs)
+
+    display = repr(responses)
+    assert wrapper.__name__ in display
+    assert "Summarize" not in display
+    assert not client.mock_calls
+
+
 class TestResponseTokenPlanning:
     @pytest.mark.asyncio
     async def test_every_sync_and_async_request_fits_measured_token_budget(self):
