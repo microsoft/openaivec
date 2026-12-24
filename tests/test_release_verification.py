@@ -131,6 +131,7 @@ def release_cli(tmp_path):
         }
         for variable in ("GH_REPO", "GH_TOKEN", "GITHUB_TOKEN"):
             env.pop(variable, None)
+        log.write_text("", encoding="utf-8")
         result = subprocess.run(
             ["bash", "-c", _release_step(step)], cwd=tmp_path, env=env, capture_output=True, text=True, check=False
         )
@@ -161,3 +162,19 @@ def test_manual_recovery_cleanup_outside_checkout(release_cli):
         ["release", "view", TAG, "--repo", REPOSITORY, "--json", "assets", "--jq", ".assets[].name"],
         ["release", "delete-asset", TAG, stale, "--repo", REPOSITORY, "--yes"],
     ]
+
+
+@pytest.mark.parametrize("with_prior_calls", [False, True])
+def test_release_cli_preserves_early_bash_failure(release_cli, monkeypatch, with_prior_calls):
+    step = "Verify GitHub Release assets"
+    if with_prior_calls:
+        result, calls = release_cli(step, ASSETS)
+        assert result.returncode == 0, result.stderr
+        assert calls
+
+    monkeypatch.setattr(sys.modules[__name__], "_release_step", lambda _: "printf 'early Bash failure\\n' >&2\nexit 23")
+    result, calls = release_cli(step, ASSETS)
+
+    assert result.returncode == 23, result.stderr
+    assert result.stderr == "early Bash failure\n"
+    assert calls == []
