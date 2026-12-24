@@ -415,7 +415,12 @@ def _namespace_observation(taken, *, strict=False):
                         assert event.category is RuntimeWarning and ".aio is already in use" in str(event.message)
                         warning = "namespaceTaken"
                 assert all(getattr(frame, name) is Other for frame, _, name in occupied)
-                assert not any(hasattr(cls, name) for cls in (pl.Expr, pl.Series) for name in ("ai", "aio"))
+                assert not any(hasattr(pl.Expr, name) for name in ("ai", "aio"))
+                if error is None:
+                    assert hasattr(pl.Series, "ai")
+                    assert hasattr(pl.Series, "aio") == (warning is None)
+                else:
+                    assert not hasattr(pl.Series, "ai") and not hasattr(pl.Series, "aio")
                 print(json.dumps({
                     name: [hasattr(frame, name) for frame in (pl.DataFrame, pl.LazyFrame)]
                     for name in ("ai", "aio")
@@ -824,3 +829,440 @@ async def test_async_dispatch_against_lean(contract_cases, sdk, monkeypatch):
     for case in contract_cases["POLARS-007"]:
         actual = await _observe_dispatch(case, monkeypatch)
         assert actual == case["expected"], case["id"]
+
+
+class _Sentiment(BaseModel):
+    sentiment: str
+    confidence: float
+
+
+def _structured(**kwargs):
+    rows = list(reversed(json.loads(kwargs["input"])["user_messages"]))
+    bodies = [{"sentiment": "positive" if "love" in row["body"] else "negative", "confidence": 0.9} for row in rows]
+    return SimpleNamespace(
+        output_parsed=kwargs["text_format"].model_validate(
+            {"assistant_messages": [{"id": row["id"], "body": body} for row, body in zip(rows, bodies)]}
+        )
+    )
+
+
+class TestSeriesSync:
+    def test_series_responses(self, sdk):
+        series = pl.Series("name", ["apple", "banana", "cherry"])
+        result = series.ai.responses("translate to French", batch_size=1, show_progress=False)
+
+        assert isinstance(result, pl.Series)
+        assert result.name == "name"
+        assert result.dtype == pl.String
+        assert result.to_list() == ["APPLE", "BANANA", "CHERRY"]
+        assert sdk.responses.parse.call_args.kwargs["model"] == "fake-responses-deployment"
+        assert _sent(sdk, "responses") == [["apple"], ["banana"], ["cherry"]]
+        sdk.close.assert_not_called()
+
+    def test_series_embeddings(self, sdk):
+        series = pl.Series("name", ["apple", "banana", "cherry"])
+        result = series.ai.embeddings(batch_size=0, show_progress=False, dimensions=2)
+
+        assert isinstance(result, pl.Series)
+        assert result.name == "name"
+        assert result.dtype == pl.List(pl.Float32)
+        assert result.to_list() == [[97.0, 5.0], [98.0, 6.0], [99.0, 6.0]]
+        assert sdk.embeddings.create.call_args.kwargs["model"] == "fake-embeddings-deployment"
+        assert sdk.embeddings.create.call_args.kwargs["dimensions"] == 2
+        assert _sent(sdk, "embeddings") == [["apple", "banana", "cherry"]]
+        sdk.close.assert_not_called()
+
+    def test_series_task(self, sdk):
+        series = pl.Series("word", ["cat", "dog"])
+        task = PreparedTask("echo", str)
+        result = series.ai.task(task, batch_size=2, show_progress=False, reasoning={"effort": "none"})
+
+        assert result.name == "word"
+        assert result.dtype == pl.String
+        assert result.to_list() == ["CAT", "DOG"]
+        assert sdk.responses.parse.call_args.kwargs["reasoning"] == {"effort": "none"}
+        assert _sent(sdk, "responses") == [["cat", "dog"]]
+
+    def test_structured_output_with_pydantic(self, sdk):
+        sdk.responses.parse.side_effect = _structured
+        series = pl.Series("review", ["I love this product!", "This is terrible", None])
+        result = series.ai.responses(
+            "Analyze sentiment and provide confidence score",
+            response_format=_Sentiment,
+            batch_size=1,
+            show_progress=False,
+        )
+
+        assert result.name == "review"
+        assert result.dtype == pl.Struct({"sentiment": pl.String, "confidence": pl.Float64})
+        assert result.to_list() == [
+            {"sentiment": "positive", "confidence": 0.9},
+            {"sentiment": "negative", "confidence": 0.9},
+            None,
+        ]
+        assert _sent(sdk, "responses") == [["I love this product!"], ["This is terrible"]]
+
+    def test_series_structured_task(self, sdk):
+        sdk.responses.parse.side_effect = _structured
+        series = pl.Series("review", ["I love it", "Terrible"])
+        task = PreparedTask("classify", _Sentiment)
+        result = series.ai.task(task, batch_size=0, show_progress=False)
+
+        assert result.dtype == pl.Struct({"sentiment": pl.String, "confidence": pl.Float64})
+        assert [row["sentiment"] for row in result.to_list()] == ["positive", "negative"]
+
+    def test_series_with_nulls(self, sdk):
+        series = pl.Series("text", ["b", None, "a", "b"])
+        result = series.ai.responses("echo", batch_size=1, show_progress=False)
+
+        assert result.name == "text"
+        assert result.to_list() == ["B", None, "A", "B"]
+        assert _sent(sdk, "responses") == [["b"], ["a"]]
+
+    def test_output_name(self, sdk):
+        series = pl.Series("text", ["a"])
+        renamed = series.ai.responses("echo", output="upper", show_progress=False)
+        assert renamed.name == "upper"
+        assert renamed.to_list() == ["A"]
+        embedded = series.ai.embeddings(output="vector", show_progress=False)
+        assert embedded.name == "vector"
+        assert embedded.dtype == pl.List(pl.Float32)
+
+    def test_empty_series_handling(self, monkeypatch):
+        def unexpected(kind):
+            pytest.fail(f"Resolved a provider dependency for {kind}")
+
+        monkeypatch.setattr(CONTAINER, "resolve", unexpected)
+        empty = pl.Series("text", [], dtype=pl.String)
+        for result, expected_dtype in [
+            (empty.ai.responses("echo"), pl.String),
+            (
+                empty.ai.responses("echo", response_format=_Sentiment),
+                pl.Struct({"sentiment": pl.String, "confidence": pl.Float64}),
+            ),
+            (empty.ai.task(PreparedTask("echo", str)), pl.String),
+            (empty.ai.embeddings(), pl.List(pl.Float32)),
+        ]:
+            assert result.name == "text"
+            assert result.dtype == expected_dtype
+            assert result.to_list() == []
+
+        all_null = pl.Series("text", [None, None], dtype=pl.Null)
+        for result in (
+            all_null.ai.responses("echo"),
+            all_null.ai.task(PreparedTask("echo", str)),
+            all_null.ai.embeddings(),
+        ):
+            assert result.name == "text"
+            assert result.to_list() == [None, None]
+        assert all_null.ai.embeddings().dtype == pl.List(pl.Float32)
+
+    @pytest.mark.parametrize("batch_size", [1, 2, 4])
+    def test_batch_size_consistency(self, sdk, batch_size):
+        series = pl.Series("text", ["apple", "banana", "cherry"])
+        result = series.ai.responses("echo", batch_size=batch_size, show_progress=False)
+        assert result.name == "text"
+        assert result.to_list() == ["APPLE", "BANANA", "CHERRY"]
+        assert [item for batch in _sent(sdk, "responses") for item in batch] == ["apple", "banana", "cherry"]
+
+    def test_no_parsed_response_becomes_null(self, sdk):
+        def no_parse(**kwargs):
+            return SimpleNamespace(output_parsed=None)
+
+        sdk.responses.parse.side_effect = no_parse
+        series = pl.Series("text", ["a", "b"])
+        result = series.ai.responses("echo", batch_size=1, show_progress=False)
+        assert result.to_list() == [None, None]
+        assert result.dtype == pl.String
+
+    def test_embedding_failure_releases_cache(self, sdk, monkeypatch):
+        close = BatchCache.close
+        released = []
+
+        def track_close(cache):
+            released.append(len(cache.cache))
+            close(cache)
+            assert not len(cache.cache)
+
+        monkeypatch.setattr(BatchCache, "close", track_close)
+        series = pl.Series("text", ["ok", None, "", "ok"])
+        with pytest.raises(ValueError, match="empty|exceeds"):
+            series.ai.embeddings(batch_size=1, show_progress=False)
+        assert _sent(sdk, "embeddings") == [["ok"]]
+        assert released == [1]
+        sdk.close.assert_not_called()
+
+    def test_bad_core_result_count_raises(self, sdk, monkeypatch):
+        monkeypatch.setattr(BatchResponses, "parse", lambda self, texts: ["A"])
+        series = pl.Series("text", ["a", "b"])
+        with pytest.raises(ValueError, match=r"per non-null input \(2\)"):
+            series.ai.responses("echo", show_progress=False)
+
+    def test_bad_embedding_result_count_raises(self, sdk, monkeypatch):
+        monkeypatch.setattr(BatchEmbeddings, "create", lambda self, texts: [])
+        series = pl.Series("text", ["a"])
+        with pytest.raises(ValueError, match=r"per non-null input \(1\)"):
+            series.ai.embeddings(show_progress=False)
+
+    @pytest.mark.parametrize(
+        "kwargs,expected_error,match",
+        [
+            ({"output": 1}, TypeError, "output"),
+            ({"batch_size": "1"}, TypeError, "batch_size"),
+            ({"show_progress": 1}, TypeError, "show_progress"),
+            ({"max_validation_retries": -1}, ValueError, "max_validation_retries"),
+            ({"response_format": int}, TypeError, "response format"),
+            ({"multimodal": True}, TypeError, "multimodal"),
+            ({"extra_body": {"input": "override"}}, ValueError, "protected request field"),
+        ],
+    )
+    def test_preflight_rejects_bad_options(self, sdk, kwargs, expected_error, match):
+        series = pl.Series("text", ["a"])
+        with pytest.raises(expected_error, match=match):
+            series.ai.responses("echo", show_progress=False, **kwargs)
+        sdk.responses.parse.assert_not_called()
+
+    def test_preflight_rejects_bad_input_dtype(self, sdk):
+        series = pl.Series("numbers", [1, 2, 3])
+        with pytest.raises(TypeError, match="String or Null dtype"):
+            series.ai.responses("echo", show_progress=False)
+        with pytest.raises(TypeError, match="String or Null dtype"):
+            series.ai.embeddings(show_progress=False)
+        sdk.responses.parse.assert_not_called()
+        sdk.embeddings.create.assert_not_called()
+
+    @pytest.mark.parametrize("operation", ["responses", "task", "embeddings"])
+    def test_matches_dataframe_and_lazyframe_results(self, sdk, operation):
+        frame = pl.DataFrame({"text": ["b", None, "a", "b"]})
+
+        for lazy in (False, True):
+            source = frame.lazy() if lazy else frame
+            method = getattr(source.ai, f"collect_{operation}" if lazy else operation)
+            if operation == "embeddings":
+                expected = method("text", output="out", batch_size=1, show_progress=False).get_column("out")
+            elif operation == "task":
+                expected = method(
+                    "text", PreparedTask("echo", str), output="out", batch_size=1, show_progress=False
+                ).get_column("out")
+            else:
+                expected = method("text", "echo", output="out", batch_size=1, show_progress=False).get_column("out")
+
+            series = frame.get_column("text")
+            if operation == "embeddings":
+                actual = series.ai.embeddings(batch_size=1, show_progress=False)
+            elif operation == "task":
+                actual = series.ai.task(PreparedTask("echo", str), batch_size=1, show_progress=False)
+            else:
+                actual = series.ai.responses("echo", batch_size=1, show_progress=False)
+
+            assert actual.name == "text"
+            assert actual.dtype == expected.dtype
+            assert actual.to_list() == expected.to_list()
+
+
+class TestSeriesAsync:
+    @pytest.mark.asyncio
+    async def test_series_aio_responses(self, async_sdk):
+        series = pl.Series("name", ["apple", "banana", "cherry"])
+        result = await series.aio.responses("translate to French", batch_size=1, max_concurrency=2, show_progress=False)
+
+        assert isinstance(result, pl.Series)
+        assert result.name == "name"
+        assert result.dtype == pl.String
+        assert result.to_list() == ["APPLE", "BANANA", "CHERRY"]
+        assert async_sdk.responses.parse.call_args.kwargs["model"] == "fake-responses-deployment"
+        assert sorted(_sent(async_sdk, "responses")) == [["apple"], ["banana"], ["cherry"]]
+        async_sdk.close.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_series_aio_embeddings(self, async_sdk):
+        series = pl.Series("name", ["apple", "banana", "cherry"])
+        result = await series.aio.embeddings(batch_size=0, max_concurrency=2, show_progress=False, dimensions=2)
+
+        assert isinstance(result, pl.Series)
+        assert result.name == "name"
+        assert result.dtype == pl.List(pl.Float32)
+        assert result.to_list() == [[97.0, 5.0], [98.0, 6.0], [99.0, 6.0]]
+        assert async_sdk.embeddings.create.call_args.kwargs["model"] == "fake-embeddings-deployment"
+        assert async_sdk.embeddings.create.call_args.kwargs["dimensions"] == 2
+        assert _sent(async_sdk, "embeddings") == [["apple", "banana", "cherry"]]
+        async_sdk.close.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_series_aio_task(self, async_sdk):
+        series = pl.Series("word", ["cat", "dog"])
+        task = PreparedTask("echo", str)
+        result = await series.aio.task(
+            task, batch_size=2, max_concurrency=1, show_progress=False, reasoning={"effort": "none"}
+        )
+
+        assert result.name == "word"
+        assert result.dtype == pl.String
+        assert result.to_list() == ["CAT", "DOG"]
+        assert async_sdk.responses.parse.call_args.kwargs["reasoning"] == {"effort": "none"}
+
+    @pytest.mark.asyncio
+    async def test_series_aio_structured_output_with_pydantic(self, async_sdk):
+        async_sdk.responses.parse.side_effect = _structured
+        series = pl.Series("review", ["I love this product!", "This is terrible", None])
+        result = await series.aio.responses(
+            "Analyze sentiment and provide confidence score",
+            response_format=_Sentiment,
+            batch_size=1,
+            max_concurrency=2,
+            show_progress=False,
+        )
+
+        assert result.dtype == pl.Struct({"sentiment": pl.String, "confidence": pl.Float64})
+        assert result.to_list() == [
+            {"sentiment": "positive", "confidence": 0.9},
+            {"sentiment": "negative", "confidence": 0.9},
+            None,
+        ]
+        assert _sent(async_sdk, "responses") == [["I love this product!"], ["This is terrible"]]
+
+    @pytest.mark.asyncio
+    async def test_series_aio_nulls_and_order_restoration(self, async_sdk):
+        series = pl.Series("text", ["b", None, "a", "b", "c"])
+        result = await series.aio.responses("echo", batch_size=1, max_concurrency=2, show_progress=False)
+
+        assert result.name == "text"
+        assert result.to_list() == ["B", None, "A", "B", "C"]
+        assert _sent(async_sdk, "responses") == [["b"], ["a"], ["c"]]
+
+    @pytest.mark.asyncio
+    async def test_series_aio_output_name(self, async_sdk):
+        series = pl.Series("text", ["a"])
+        renamed = await series.aio.responses("echo", output="upper", show_progress=False)
+        assert renamed.name == "upper"
+        assert renamed.to_list() == ["A"]
+        embedded = await series.aio.embeddings(output="vector", show_progress=False)
+        assert embedded.name == "vector"
+        assert embedded.dtype == pl.List(pl.Float32)
+
+    @pytest.mark.asyncio
+    async def test_series_aio_empty_and_all_null_no_client(self, monkeypatch):
+        def unexpected(kind):
+            pytest.fail(f"Resolved a provider dependency for {kind}")
+
+        monkeypatch.setattr(CONTAINER, "resolve", unexpected)
+        empty = pl.Series("text", [], dtype=pl.String)
+        for result, expected_dtype in [
+            (await empty.aio.responses("echo", show_progress=False), pl.String),
+            (await empty.aio.task(PreparedTask("echo", str), show_progress=False), pl.String),
+            (await empty.aio.embeddings(show_progress=False), pl.List(pl.Float32)),
+        ]:
+            assert result.name == "text"
+            assert result.dtype == expected_dtype
+            assert result.to_list() == []
+
+        all_null = pl.Series("text", [None, None], dtype=pl.Null)
+        assert (await all_null.aio.responses("echo", show_progress=False)).to_list() == [None, None]
+        assert (await all_null.aio.task(PreparedTask("echo", str), show_progress=False)).to_list() == [None, None]
+        assert (await all_null.aio.embeddings(show_progress=False)).to_list() == [None, None]
+
+    @pytest.mark.parametrize("limit,error", [(True, TypeError), (1.5, TypeError), (0, ValueError), (-1, ValueError)])
+    @pytest.mark.asyncio
+    async def test_series_aio_concurrency_validation(self, async_sdk, limit, error):
+        series = pl.Series("text", ["a"])
+        for operation in ("responses", "task", "embeddings"):
+            with pytest.raises(error, match="max_concurrency"):
+                if operation == "embeddings":
+                    await series.aio.embeddings(max_concurrency=limit, show_progress=False)
+                elif operation == "task":
+                    await series.aio.task(PreparedTask("echo", str), max_concurrency=limit, show_progress=False)
+                else:
+                    await series.aio.responses("echo", max_concurrency=limit, show_progress=False)
+        async_sdk.responses.parse.assert_not_called()
+        async_sdk.embeddings.create.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_series_aio_no_parsed_response_becomes_null(self, async_sdk):
+        async def no_parse(**kwargs):
+            return SimpleNamespace(output_parsed=None)
+
+        async_sdk.responses.parse.side_effect = no_parse
+        series = pl.Series("text", ["a", "b"])
+        result = await series.aio.responses("echo", batch_size=1, show_progress=False)
+        assert result.to_list() == [None, None]
+        assert result.dtype == pl.String
+
+    @pytest.mark.asyncio
+    async def test_series_aio_bad_core_result_count(self, async_sdk, monkeypatch):
+        async def short_result(self, texts):
+            return ["A"]
+
+        monkeypatch.setattr(AsyncBatchResponses, "parse", short_result)
+        series = pl.Series("text", ["a", "b"])
+        with pytest.raises(ValueError, match=r"per non-null input \(2\)"):
+            await series.aio.responses("echo", show_progress=False)
+
+    @pytest.mark.asyncio
+    async def test_series_aio_cancellation_releases_cache(self, async_sdk, monkeypatch):
+        started = asyncio.Event()
+        closed = []
+
+        async def blocked_parse(self, texts):
+            started.set()
+            await asyncio.Event().wait()
+
+        aclose = AsyncBatchCache.aclose
+
+        async def track_close(cache):
+            await aclose(cache)
+            closed.append(cache)
+
+        monkeypatch.setattr(AsyncBatchResponses, "parse", blocked_parse)
+        monkeypatch.setattr(AsyncBatchCache, "aclose", track_close)
+        series = pl.Series("text", ["a"])
+
+        pending = asyncio.create_task(series.aio.responses("echo", batch_size=1, show_progress=False))
+        async with asyncio.timeout(5):
+            await started.wait()
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        assert len(closed) == 1
+        assert not len(closed[0].cache)
+        async_sdk.close.assert_not_called()
+
+    @pytest.mark.parametrize("operation", ["responses", "task", "embeddings"])
+    @pytest.mark.asyncio
+    async def test_matches_dataframe_and_lazyframe_results(self, async_sdk, operation):
+        frame = pl.DataFrame({"text": ["b", None, "a", "b"]})
+
+        for lazy in (False, True):
+            source = frame.lazy() if lazy else frame
+            method = getattr(source.aio, f"collect_{operation}" if lazy else operation)
+            if operation == "embeddings":
+                expected = await method("text", output="out", batch_size=1, max_concurrency=1, show_progress=False)
+                expected = expected.get_column("out")
+            elif operation == "task":
+                expected = await method(
+                    "text",
+                    PreparedTask("echo", str),
+                    output="out",
+                    batch_size=1,
+                    max_concurrency=1,
+                    show_progress=False,
+                )
+                expected = expected.get_column("out")
+            else:
+                expected = await method(
+                    "text", "echo", output="out", batch_size=1, max_concurrency=1, show_progress=False
+                )
+                expected = expected.get_column("out")
+
+            series = frame.get_column("text")
+            if operation == "embeddings":
+                actual = await series.aio.embeddings(batch_size=1, max_concurrency=1, show_progress=False)
+            elif operation == "task":
+                actual = await series.aio.task(
+                    PreparedTask("echo", str), batch_size=1, max_concurrency=1, show_progress=False
+                )
+            else:
+                actual = await series.aio.responses("echo", batch_size=1, max_concurrency=1, show_progress=False)
+
+            assert actual.name == "text"
+            assert actual.dtype == expected.dtype
+            assert actual.to_list() == expected.to_list()
