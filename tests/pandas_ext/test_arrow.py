@@ -80,23 +80,25 @@ class TestArrowEmbeddings:
         conn.close()
 
 
-@pytest.mark.parametrize("arrow", [False, True])
+@pytest.mark.parametrize("left_arrow", [False, True])
+@pytest.mark.parametrize("right_arrow", [False, True])
 @pytest.mark.parametrize(("dtype", "value"), [("int8", 100), ("int64", 2**62)])
-def test_similarity_widens_before_multiplying_integers(arrow, dtype, value):
+def test_similarity_widens_before_multiplying_integers(left_arrow, right_arrow, dtype, value):
     vector = np.array([value, value], dtype=dtype)
-    column = pd.Series(
-        [vector], dtype=pd.ArrowDtype(pa.list_(pa.from_numpy_dtype(vector.dtype), 2)) if arrow else object
-    )
+    arrow_dtype = pd.ArrowDtype(pa.list_(pa.from_numpy_dtype(vector.dtype), 2))
+    left = pd.Series([vector], dtype=arrow_dtype if left_arrow else object)
+    right = pd.Series([vector], dtype=arrow_dtype if right_arrow else object)
 
-    scores = pd.DataFrame({"a": column, "b": column}).ai.similarity("a", "b")
+    scores = pd.DataFrame({"a": left, "b": right}).ai.similarity("a", "b")
 
     assert scores.tolist() == pytest.approx([1.0])
 
 
-@pytest.mark.parametrize("arrow", [False, True])
-def test_similarity_rejects_broadcastable_dimensions(arrow):
-    left = pd.Series([[1]], dtype=pd.ArrowDtype(pa.list_(pa.float32(), 1)) if arrow else object)
-    right = pd.Series([[1, 1]], dtype=pd.ArrowDtype(pa.list_(pa.float32(), 2)) if arrow else object)
+@pytest.mark.parametrize("left_arrow", [False, True])
+@pytest.mark.parametrize("right_arrow", [False, True])
+def test_similarity_rejects_broadcastable_dimensions(left_arrow, right_arrow):
+    left = pd.Series([[1]], dtype=pd.ArrowDtype(pa.list_(pa.float32(), 1)) if left_arrow else object)
+    right = pd.Series([[1, 1]], dtype=pd.ArrowDtype(pa.list_(pa.float32(), 2)) if right_arrow else object)
     with pytest.raises(ValueError, match="dimension"):
         pd.DataFrame({"a": left, "b": right}).ai.similarity("a", "b")
 
