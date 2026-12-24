@@ -8,13 +8,30 @@ from pydantic import BaseModel
 from openaivec import pandas_ext  # noqa: F401 – registers accessors
 
 
-def test_series_extract_zero_name_preserves_existing_column():
-    frame = pd.DataFrame({0: [{"score": 1}], "score": [3]}, index=[42])
+@pytest.mark.parametrize(("name", "field"), [(0, "0_score"), ("", "_score")])
+def test_series_extract_falsey_name_preserves_existing_column(name, field):
+    frame = pd.DataFrame({name: [{"score": 1}], "score": [3]}, index=[42])
 
-    joined = frame.join(frame[0].ai.extract())
+    joined = frame.join(frame[name].ai.extract())
 
-    assert joined.loc[42, "0_score"] == 1
+    assert joined.index.equals(frame.index)
+    assert joined.columns.tolist() == [name, "score", field]
+    assert joined.loc[42, field] == 1
     assert joined.loc[42, "score"] == 3
+
+
+def test_series_extract_without_name(fruit_model):
+    sample_series = pd.Series(
+        [
+            fruit_model(name="apple", color="red", taste="crunchy"),
+            fruit_model(name="banana", color="yellow", taste="soft"),
+            fruit_model(name="cherry", color="red", taste="tart"),
+        ],
+        index=[42, 24, 42],
+    )
+    extracted_df = sample_series.ai.extract()
+    assert extracted_df.columns.tolist() == ["name", "color", "taste"]
+    assert extracted_df.index.equals(sample_series.index)
 
 
 @pytest.mark.requires_api
@@ -100,18 +117,6 @@ class TestSeriesSync:
         )
         extracted_df = sample_series.ai.extract()
         expected_columns = ["fruit_name", "fruit_color", "fruit_taste"]
-        assert list(extracted_df.columns) == expected_columns
-
-    def test_series_extract_without_name(self, fruit_model):
-        sample_series = pd.Series(
-            [
-                fruit_model(name="apple", color="red", taste="crunchy"),
-                fruit_model(name="banana", color="yellow", taste="soft"),
-                fruit_model(name="cherry", color="red", taste="tart"),
-            ]
-        )
-        extracted_df = sample_series.ai.extract()
-        expected_columns = ["name", "color", "taste"]
         assert list(extracted_df.columns) == expected_columns
 
     def test_series_extract_with_none(self, fruit_model):

@@ -20,8 +20,9 @@ fixed-size or variable-length lists. Dimensions that do not match raise
 `ValueError`. The result is empty for empty input and `NaN` for a pair with a
 zero-norm vector. Integer inputs are promoted to floating point before arithmetic.
 
-`Series.ai.extract()` expands dicts and Pydantic models into columns, prefixes
-the field names when the Series has a non-empty name, and preserves the index.
+`Series.ai.extract()` expands dicts and Pydantic models into columns and
+preserves the index. If the Series name is not `None`, each field name is
+prefixed with the name and an underscore, including names like `0` and `""`.
 A missing result contributes an empty record. `DataFrame.ai.extract(column)`
 replaces the selected column with those fields while keeping the other columns.
 
