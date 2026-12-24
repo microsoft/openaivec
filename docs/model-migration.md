@@ -2,9 +2,9 @@
 
 The default OpenAI Responses model is now `gpt-6-luna`, replacing
 `gpt-4.1-mini`. This affects calls that resolve the package default, including
-pandas accessors, schema inference, prompt improvement, and newly created
-Spark or DuckDB UDFs. Explicit model names are preserved. The Responses API and
-Pydantic structured-output interfaces stay the same; embeddings are unchanged.
+pandas and Polars accessors, schema inference, prompt improvement, and newly
+created Spark or DuckDB UDFs. Explicit model names are preserved. The Responses
+API and Pydantic structured-output interfaces stay the same; embeddings are unchanged.
 
 Fabric built-in defaults remain `gpt-5.1` for Responses and
 `text-embedding-ada-002` for embeddings. Their availability follows Fabric's
@@ -15,26 +15,30 @@ availability. See [authentication](authentication.md) for those routes.
 ## Choose a model and reasoning setting
 
 Start with Luna and `reasoning={"effort": "none"}` for classification,
-extraction, translation, and routine table processing. Evaluate Luna with `low`
-or Sol with `low` when your task needs more complex judgment. These are starting
-settings for evaluation, not a guarantee of equivalent output quality.
+extraction, translation, and routine table processing at high volume. Luna
+remains the openaivec default for the public OpenAI Responses API. Use the
+[OpenAI model catalog](https://developers.openai.com/api/docs/models) to compare
+options for more demanding tasks. These are starting settings for evaluation,
+not a guarantee of equivalent output quality.
 
 | Workload | Model | Initial reasoning setting |
 | --- | --- | --- |
-| Routine processing of many rows | `gpt-6-luna` | `none` |
-| More demanding tasks | `gpt-6-luna` | `low` |
-| Complex analysis or schema inference | `gpt-6-sol` | `low` |
+| Routine processing of many rows | [`gpt-6-luna`](https://developers.openai.com/api/docs/models/gpt-6-luna) | `none` |
+| More demanding tasks on the default model | `gpt-6-luna` | `low` |
+| Balance capability and cost | [`gpt-6.2-sol`](https://developers.openai.com/api/docs/models/gpt-6.2-sol) | `low` |
+| Analyze inputs that need more complex reasoning | [`gpt-6.3-astra`](https://developers.openai.com/api/docs/models/gpt-6.3-astra) | `low` |
+| Evaluate another model that accepts `none` | [`gpt-6.1-terra`](https://developers.openai.com/api/docs/models/gpt-6.1-terra) | `none` |
 
-Luna and Sol support the Responses API and Structured Outputs. Both default to
-`medium` reasoning if you omit the setting. Changing only the model name can
-therefore change latency and token usage. `openaivec` forwards your API options
-unchanged and does not inject a reasoning setting or remove incompatible options.
-See the official [Luna model page](https://developers.openai.com/api/docs/models/gpt-6-luna)
-and [Sol model page](https://developers.openai.com/api/docs/models/gpt-6-sol).
+These models support the Responses API and Structured Outputs. Astra and Sol
+do not accept `none`: change any existing `reasoning={"effort": "none"}` to a
+supported setting such as `reasoning={"effort": "low"}` when switching to
+either model. Luna uses `medium` if you omit the setting. `openaivec`
+forwards your API options unchanged. It does not inject a reasoning setting or
+remove incompatible options.
 
 For reasoning other than `none`, omit `temperature`, `top_p`, and
 logprobs-related options. Review both the options supplied to a wrapper factory
-and those supplied to pandas methods or UDF factories. See the official
+and those supplied to DataFrame methods or UDF factories. See the official
 [migration guidance](https://developers.openai.com/api/docs/guides/latest-model/gpt-6-astra.md#migration-quickstart).
 
 ## Update calls
@@ -76,6 +80,11 @@ wrapper. Its `parse()` method receives only the input list. `PreparedTask`
 stores instructions and a schema, so supply the reasoning setting each time you
 construct a wrapper or call `.ai.task()` / `.aio.task()`.
 
+To opt in across subsequent calls that resolve the shared OpenAI Responses
+model, use `openaivec.set_responses_model("gpt-6.3-astra")` and pass a compatible
+reasoning setting on each call. To try Astra without changing the shared
+setting, set `model_name` and `reasoning` on a new wrapper:
+
 ```python
 from openai import OpenAI
 from openaivec import BatchResponses
@@ -83,19 +92,23 @@ from openaivec import BatchResponses
 with OpenAI() as client:
     responses = BatchResponses.of(
         client=client,
-        model_name="gpt-6-luna",
+        model_name="gpt-6.3-astra",
         system_message="Translate each input to French.",
-        reasoning={"effort": "none"},
+        reasoning={"effort": "low"},
         batch_size=2,
     )
     translations = responses.parse(["apple", "banana"])
 ```
 
+For Azure OpenAI, use your resource's deployment name instead of the public
+OpenAI model ID. Check availability and supported options for that deployment;
+the public OpenAI catalog does not establish Azure availability.
+
 For schema-less parsing, the API options apply to schema inference and extraction.
 Provide an explicit Pydantic `response_format` if the output shape must stay
 fixed. Update any manually constructed `SchemaInferer` or `AsyncSchemaInferer`
-with the selected model. `FewShotPromptBuilder.improve()` also accepts
-`reasoning={"effort": "none"}`.
+with the selected model. `FewShotPromptBuilder.improve()` also accepts reasoning
+options; use `none` only with a compatible model such as Luna.
 
 ## Recreate UDFs after configuration changes
 
@@ -177,8 +190,9 @@ OPENAIVEC_TEST_RESPONSES_MODEL=gpt-6-luna uv run pytest tests/test_model_migrati
 The test requires API credentials and access to the selected model. It checks
 request and output contracts; use application-specific labeled data to assess
 quality and record latency and costs separately. Run the baseline with
-`OPENAIVEC_TEST_RESPONSES_MODEL` set to the previous model; the test applies
-reasoning settings only to compatible GPT-6 models.
+`OPENAIVEC_TEST_RESPONSES_MODEL` set to the previous model. The suite includes an
+explicit `none` case for GPT-6 models, so do not point this suite at Astra or Sol.
+Evaluate those models on your task sample with a supported setting such as `low`.
 
 Start with a small fixed batch and low concurrency, then tune batching against
 your provider limits. Verify sync and async paths and the dataframe or SQL

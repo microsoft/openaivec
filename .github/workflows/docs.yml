@@ -72,7 +72,7 @@ jobs:
           echo "$RUNNER_TEMP/$release/bin" >> "$GITHUB_PATH"
 
       - name: Install dependencies via uv
-        run: uv sync --frozen --group docs
+        run: uv sync --frozen --group docs --extra polars
 
       - name: Audit Lean statements and compare required cases with Python
         env:
@@ -89,7 +89,7 @@ jobs:
             lake env lean -DwarningAsError=true Verify.lean
             lake env leanchecker --fresh -v Verify
           )
-          uv run --frozen python -m formal.check_contracts
+          uv run --frozen --group docs --extra polars python -m formal.check_contracts
           python formal/render_docs.py "$OPENAIVEC_THEOREM_REPORT" --evidence "$RUNNER_TEMP/verified-contracts.json"
 
       - name: Save contract evidence
@@ -100,7 +100,7 @@ jobs:
           if-no-files-found: error
 
       - name: Build with uv
-        run: uv run --frozen mkdocs build --strict -d site
+        run: uv run --frozen --group docs --extra polars mkdocs build --strict -d site
 
       - name: Capture the verification page preview
         if: github.event_name == 'pull_request'

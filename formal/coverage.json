@@ -139,6 +139,36 @@
     ]
   },
   {
+    "title": "Polars execution, async dispatch, and row alignment",
+    "contract": "Local checks precede lazy materialization and failed preprocessing sends nothing. Checked results preserve row positions. A synchronous namespace conflict prevents registration; an asynchronous conflict leaves the synchronous namespace available. The singleton-batch async model bounds active work, stops admission on failure or cancellation, and publishes only after joining active work.",
+    "sources": [
+      "docs/api/polars_ext.md"
+    ],
+    "proofs": [
+      "OpenAIVec.Polars.lazy_collects_once",
+      "OpenAIVec.Polars.rejected_preprocessing_sends_nothing",
+      "OpenAIVec.Polars.no_texts_skip_core",
+      "OpenAIVec.Polars.exact_column_checks",
+      "OpenAIVec.Polars.exact_scatter_at_position",
+      "OpenAIVec.Polars.singleton_work_is_ordered_unique",
+      "OpenAIVec.Polars.count_mismatch_never_appends",
+      "OpenAIVec.Polars.append_retains_source",
+      "OpenAIVec.Polars.sync_conflict_aborts_registration",
+      "OpenAIVec.Polars.async_conflict_keeps_sync_registration",
+      "OpenAIVec.Polars.Async.reachable_bound",
+      "OpenAIVec.Polars.Async.issued_prefix_matches_deduplication",
+      "OpenAIVec.Polars.Async.stopped_never_sends",
+      "OpenAIVec.Polars.Async.publish_waits_for_drain",
+      "OpenAIVec.Polars.Async.drained_failure_never_publishes",
+      "OpenAIVec.Polars.Async.publish_uses_row_keys"
+    ],
+    "evidence": [
+      "tests/test_polars.py",
+      "tests/_cache/test_async_lifecycle.py",
+      "tests/test_dependencies.py"
+    ]
+  },
+  {
     "title": "Spark partition isolation",
     "contract": "Each partition invocation has its own cache and concurrency bound. Structured results retain the declared Arrow columns when every result is missing. Captured client ownership governs cleanup.",
     "sources": [

@@ -59,6 +59,7 @@ These measurements used GPT-5.1 and the sample workload in the notebook. In that
 - [Using with Apache Spark UDFs](#using-with-apache-spark-udfs)
 - [Spark authentication options](#spark-authentication-options)
 - [Using with DuckDB](#using-with-duckdb)
+- [Using with Polars](#using-with-polars)
 - [Agent skill for batch data processing](#agent-skill-for-batch-data-processing)
 - [Building Prompts](#building-prompts)
 - [Using with Microsoft Fabric](#using-with-microsoft-fabric)
@@ -451,6 +452,15 @@ See the [DuckDB API guide](https://microsoft.github.io/openaivec/api/duckdb_ext/
 for the pandas feature mapping and examples.
 
 📓 **[DuckDB tutorial →](https://microsoft.github.io/openaivec/examples/duckdb/)**
+
+## Using with Polars
+
+Install `openaivec[polars]`, then use `from openaivec import polars_ext` to
+enable `.ai` and `.aio` on `DataFrame` and `LazyFrame`. Use `.ai.responses()`,
+`.ai.task()`, or `.ai.embeddings()` to append an output column, or `await` the same
+method on `.aio` for asynchronous batching with `max_concurrency`. On a lazy
+frame, filter and project before calling the corresponding `collect_*()` method.
+See the [Polars API guide](https://microsoft.github.io/openaivec/api/polars_ext/).
 
 ## Agent skill for batch data processing
 

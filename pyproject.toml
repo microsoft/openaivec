@@ -63,6 +63,7 @@ docs = [
 ]
 
 [project.optional-dependencies]
+polars = ["polars>=1.32.3"]
 spark = ["pyspark>=4.0.0"]
 
 [tool.ty.src]

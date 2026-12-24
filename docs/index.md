@@ -43,6 +43,13 @@ Perfect for **data scientists**, **analysts**, and **ML engineers** who want to 
     uv add "openaivec[spark]"
     ```
 
+=== "With Polars Support"
+    ```bash
+    pip install "openaivec[polars]"
+    # or
+    uv add "openaivec[polars]"
+    ```
+
 ## Agent Skill for high-volume information extraction
 
 The portable `openaivec-skill` helps Agent Skills-compatible assistants safely
@@ -89,6 +96,7 @@ Detailed documentation for all components:
 
 🔗 **[Main Package](api/main.md)** - Core classes (BatchResponses, BatchEmbeddings, FewShotPromptBuilder)  
 🔗 **[pandas_ext](api/pandas_ext.md)** - Pandas Series and DataFrame extensions  
+🔗 **[polars_ext](api/polars_ext.md)** - Polars DataFrame and LazyFrame extensions<br>
 🔗 **[spark_ext](api/spark_ext.md)** - Apache Spark UDF builders  
 🔗 **[task](api/task.md)** - Pre-built task modules for NLP and customer support
 

@@ -81,6 +81,76 @@ async def test_failed_map_drains_siblings_before_reuse(failure: str):
 
 
 @pytest.mark.asyncio
+async def test_batch_failure_stops_a_ready_peer_from_sending_later_batches():
+    cache = AsyncBatchCache[int, int](batch_size=1, max_concurrency=2, show_progress=False)
+    ready = asyncio.Event()
+    release = asyncio.Event()
+    sent = []
+
+    async def mapper(items: list[int]) -> list[int]:
+        sent.extend(items)
+        if items == [1]:
+            ready.set()
+        await release.wait()
+        if items == [0]:
+            raise ValueError("mapper failed")
+        return items
+
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(cache.map([0, 1, 2, 3], mapper))
+        try:
+            await ready.wait()
+            release.set()
+            with pytest.raises(ValueError, match="mapper failed"):
+                await task
+            assert sent == [0, 1]
+        finally:
+            release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await cache.aclose()
+
+
+@pytest.mark.asyncio
+async def test_repeated_cancellation_does_not_interrupt_worker_drain():
+    cache = AsyncBatchCache[int, int](batch_size=1, max_concurrency=1, show_progress=False)
+    started = asyncio.Event()
+    cleaning = asyncio.Event()
+    release = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def mapper(items: list[int]) -> list[int]:
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cleaning.set()
+            await release.wait()
+            cleaned.set()
+        return items
+
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(cache.map([0, 1], mapper))
+        try:
+            await started.wait()
+            task.cancel()
+            await cleaning.wait()
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert cleaned.is_set()
+            assert not cache._inflight
+        finally:
+            release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await cache.aclose()
+
+
+@pytest.mark.asyncio
 async def test_cancellation_with_full_producer_queue():
     cache = AsyncBatchCache[int, int](batch_size=1, max_concurrency=1, show_progress=False)
     started = asyncio.Event()

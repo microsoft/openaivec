@@ -92,6 +92,7 @@ nav:
       - Transport Retries: api/retries.md
       - pandas_ext: api/pandas_ext.md
       - duckdb_ext: api/duckdb_ext.md
+      - polars_ext: api/polars_ext.md
       - spark_ext: api/spark_ext.md
       - task: api/task.md
   - Task Domains:
