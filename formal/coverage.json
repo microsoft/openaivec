@@ -159,7 +159,7 @@
   },
   {
     "title": "Polars execution, async dispatch, and row alignment",
-    "contract": "Local checks precede lazy materialization and failed preprocessing sends nothing. Checked results preserve row positions. A synchronous namespace conflict prevents registration; an asynchronous conflict leaves the synchronous namespace available. The singleton-batch async model bounds active work, stops admission on failure or cancellation, and publishes only after joining active work.",
+    "contract": "Local checks precede lazy materialization and failed preprocessing sends nothing. Checked results preserve row positions. A synchronous namespace conflict on any of DataFrame, LazyFrame, or Series prevents registration. An asynchronous conflict installs only the synchronous namespace unless the warning is raised as an error, in which case nothing is registered. The singleton-batch async model bounds active work, stops admission on failure or cancellation, and publishes only after joining active work.",
     "sources": [
       "docs/api/polars_ext.md"
     ],
@@ -174,6 +174,7 @@
       "OpenAIVec.Polars.append_retains_source",
       "OpenAIVec.Polars.sync_conflict_aborts_registration",
       "OpenAIVec.Polars.async_conflict_keeps_sync_registration",
+      "OpenAIVec.Polars.async_conflict_as_error_leaves_namespaces_unchanged",
       "OpenAIVec.Polars.Async.reachable_bound",
       "OpenAIVec.Polars.Async.issued_prefix_matches_deduplication",
       "OpenAIVec.Polars.Async.stopped_never_sends",
@@ -189,7 +190,7 @@
   },
   {
     "title": "Spark partition isolation",
-    "contract": "Each partition invocation has its own cache and concurrency bound. Structured results retain the declared Arrow columns when every result is missing. Captured client ownership governs cleanup. Structured numeric fields use signed 64-bit integers and doubles, including within arrays and nested structs. Out-of-range integers are rejected and missing values stay null.",
+    "contract": "Each partition invocation has its own cache and concurrency bound. Structured results retain the declared Arrow columns when every result is missing. Captured client ownership governs cleanup. Structured numeric fields use signed 64-bit integers and doubles, including within arrays and nested structs. Out-of-range integers are rejected and missing values stay null. A Literal field uses its common supported non-null type or fails registration.",
     "sources": [
       "docs/api/spark_ext.md",
       "docs/examples/spark.ipynb"
@@ -205,7 +206,9 @@
       "OpenAIVec.NumericResults.Spark.long_value_exact",
       "OpenAIVec.NumericResults.Spark.long_value_rejects_outside",
       "OpenAIVec.NumericResults.Spark.missing_long_stays_null",
-      "OpenAIVec.NumericResults.Spark.numeric_types_under_optional_and_array"
+      "OpenAIVec.NumericResults.Spark.numeric_types_under_optional_and_array",
+      "OpenAIVec.Integrations.spark_literal_scalar_iff",
+      "OpenAIVec.Integrations.spark_literal_array_schema"
     ],
     "evidence": [
       "tests/core/test_spark_concurrency_scope.py",

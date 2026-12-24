@@ -41,13 +41,16 @@ claim for real providers. `Polars.Async` models admission, completion, stop,
 and join separately. It checks the bound and preservation of the first-seen
 prefix, no admission after stop, and row alignment from completed values.
 It does not model event-loop scheduling, threads, or remote cancellation.
-Comparisons retain observed send order across the public `.ai` and `.aio`
-eager/lazy accessors. Concurrent comparisons gate the real async SDK through
-a fake HTTP transport to observe a saturated wave, reversed completion,
-failure, and cancellation. Focused Python tests also check concrete dtype
-conversion, thread execution of `collect()`, and repeated cancellation during
-drain. Run the same Polars tests on Python 3.11 with `--with 'polars==1.32.3'`
-to check the floor.
+Serial comparisons retain observed send order across the public `.ai` and `.aio`
+frame accessors. Concurrent comparisons record entry to a fake HTTP transport
+used by the real async SDK. Either entry order is allowed within the first
+saturated wave; later sends, reversed completion, row order, failure, and
+cancellation are compared without reordering. The namespace model and fresh
+Python imports cover all six slots on `DataFrame`, `LazyFrame`, and `Series`,
+including raising the `.aio` warning as an error. Focused Python tests also check
+Series parity, concrete dtype conversion, worker-thread preparation, and repeated
+cancellation during drain. Run the same Polars tests on Python 3.11 with
+`--with 'polars==1.32.3'` to check the floor.
 
 For embedding output columns ([#296](https://github.com/microsoft/openaivec/issues/296)),
 `Integrations.EmbeddingColumns` models the running offset and validity of

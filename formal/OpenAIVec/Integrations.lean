@@ -486,9 +486,51 @@ inductive Scalar where
   | text | integer | decimal | floating | boolean | binary | timestamp | date | time | uuid | dictionary | literal
   deriving DecidableEq
 
+abbrev Spark.SignedLong (n : Int) : Prop := -(2 ^ 63 : Int) ≤ n ∧ n < 2 ^ 63
+
+inductive SparkLiteral where
+  | text (value : String)
+  | integer (value : Int)
+  | boolean (value : Bool)
+  | unsupported
+
+def SparkLiteral.scalar : SparkLiteral → Option Scalar
+  | .text _ => some .text
+  | .integer n => if Spark.SignedLong n then some .integer else none
+  | .boolean _ => some .boolean
+  | .unsupported => none
+
+/-- `none` is an explicit null choice. It does not contribute a type. -/
+def sparkLiteralScalar (values : List (Option SparkLiteral)) : Option Scalar :=
+  match values.filterMap id with
+  | [] => none
+  | first :: rest =>
+    match first.scalar with
+    | none => none
+    | some kind =>
+      if rest.all (fun value => decide (value.scalar = some kind)) then some kind else none
+
+theorem spark_literal_scalar_iff (values : List (Option SparkLiteral)) (kind : Scalar) :
+    sparkLiteralScalar values = some kind ↔
+      values.filterMap id ≠ [] ∧ ∀ value ∈ values.filterMap id, value.scalar = some kind := by
+  unfold sparkLiteralScalar
+  generalize values.filterMap id = nonNull
+  cases nonNull with
+  | nil => simp
+  | cons first rest =>
+    simp only [List.forall_mem_cons]
+    cases first.scalar with
+    | none => simp
+    | some found =>
+      by_cases same : found = kind
+      · subst found
+        simp [List.all_eq_true]
+      · simp [same]
+
 mutual
   inductive Annotation where
     | scalar (value : Scalar)
+    | sparkLiteral (values : List (Option SparkLiteral))
     | array (element : Annotation)
     | optional (surface : OptionalSpelling) (element : Annotation)
     | union (first second : Annotation)
@@ -521,7 +563,7 @@ def scalarType : Engine → Scalar → Option SqlType
   | .duckdb, .decimal => some (.atom "DECIMAL(38,18)")
   | .duckdb, .uuid => some (.atom "UUID")
   | .duckdb, .dictionary => some (.atom "JSON")
-  | .spark, .text | .spark, .literal => some (.atom "StringType")
+  | .spark, .text => some (.atom "StringType")
   | .spark, .integer => some (.atom "LongType")
   | .spark, .floating => some (.atom "DoubleType")
   | .spark, .boolean => some (.atom "BooleanType")
@@ -545,6 +587,8 @@ def duckdbStructuredTypeCases : Lean.Json :=
 mutual
   def sqlType (engine : Engine) : Annotation → Option SqlType
     | .scalar value => scalarType engine value
+    | .sparkLiteral values =>
+      if engine = .spark then (sparkLiteralScalar values).bind (scalarType .spark) else none
     | .array element => (sqlType engine element).map SqlType.array
     | .optional _ element => sqlType engine element
     | .union _ _ => none
@@ -566,7 +610,7 @@ theorem mapped_struct_fields_preserve_order (engine : Engine) (fields : Fields)
     (result : List (String × SqlType)) (mapped : sqlFields engine fields = some result) :
     result.map Prod.fst = fieldNames fields := by
   induction fields using Fields.rec (motive_1 := fun _ => True) generalizing result with
-  | scalar | array | optional | union | record => trivial
+  | scalar | sparkLiteral | array | optional | union | record => trivial
   | empty => simp [sqlFields] at mapped; simp [← mapped, fieldNames]
   | field name annotation rest _ ih =>
     cases headResult : sqlType engine annotation with
@@ -584,9 +628,41 @@ theorem optional_spellings_map_identically (engine : Engine) (annotation : Annot
 theorem optional_array_elements_preserve_sql_element_type (engine : Engine) (annotation : Annotation) :
     sqlType engine (.array (.optional .pep604 annotation)) = sqlType engine (.array annotation) := rfl
 
+theorem spark_literal_array_schema (values : List (Option SparkLiteral)) :
+    sqlType .spark (.optional .pep604 (.array (.sparkLiteral values))) =
+      ((sparkLiteralScalar values).bind (scalarType .spark)).map SqlType.array := rfl
+
 theorem nonoptional_union_rejected_under_optional_or_array (engine : Engine) (a b : Annotation) :
     sqlType engine (.optional .typingOptional (.union a b)) = none ∧
       sqlType engine (.array (.union a b)) = none := ⟨rfl, rfl⟩
+
+private def literalChoiceJson : Option SparkLiteral → Lean.Json
+  | none => .null
+  | some (.text text) => Lean.toJson text
+  | some (.integer n) => Lean.toJson n
+  | some (.boolean flag) => Lean.toJson flag
+  | some .unsupported => Lean.Json.mkObj [("bytes", Lean.toJson "bytes")]
+
+private def sparkLiteralCase (name : String) (values : List (Option SparkLiteral)) : Lean.Json :=
+  let annotation : Annotation := .optional .pep604 (.array (.sparkLiteral values))
+  let expected := match sqlType .spark annotation with
+      | some (.array (.atom kind)) => Lean.toJson kind
+      | _ => .null
+  Lean.Json.mkObj [
+      ("id", Lean.toJson name),
+      ("choices", Lean.toJson (values.map literalChoiceJson)),
+      ("expected", expected)]
+
+def sparkLiteralCases : Lean.Json := Lean.toJson [
+  sparkLiteralCase "spark-literal-integer"
+      [some (.integer 0), some (.integer 1), some (.integer (-(2 ^ 63))), some (.integer (2 ^ 63 - 1)), none],
+  sparkLiteralCase "spark-literal-boolean" [some (.boolean false), some (.boolean true), none],
+  sparkLiteralCase "spark-literal-string" [some (.text "no"), some (.text "ok")],
+  sparkLiteralCase "spark-literal-mixed" [some (.boolean false), some (.integer 0)],
+  sparkLiteralCase "spark-literal-unsupported" [some .unsupported],
+  sparkLiteralCase "spark-literal-null-only" [none],
+  sparkLiteralCase "spark-literal-below-minimum" [some (.integer (-(2 ^ 63) - 1))],
+  sparkLiteralCase "spark-literal-above-maximum" [some (.integer (2 ^ 63))]]
 
 inductive ParseRequest where
   | explicitText

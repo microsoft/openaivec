@@ -269,14 +269,14 @@ jobs:
         run: |
           set -euo pipefail
           version="${RELEASE_TAG#v}"
-          assets="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')"
+          assets="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
           while IFS= read -r asset; do
             case "$asset" in
               "openaivec-${version}-"*.whl | "openaivec-${version}.tar.gz" | \
               "openaivec-${version}-"*.whl.bundle.json | "openaivec-${version}.tar.gz.bundle.json")
                 ;;
               openaivec-*)
-                gh release delete-asset "$RELEASE_TAG" "$asset" --yes
+                gh release delete-asset "$RELEASE_TAG" "$asset" --repo "$GITHUB_REPOSITORY" --yes
                 ;;
             esac
           done <<< "$assets"
@@ -287,7 +287,7 @@ jobs:
         run: |
           set -euo pipefail
           for attempt in {1..6}; do
-            assets="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')"
+            assets="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
             missing=()
             for artifact in release-package/dist/*.whl release-package/dist/*.tar.gz signatures/*.bundle.json; do
               name="$(basename "$artifact")"

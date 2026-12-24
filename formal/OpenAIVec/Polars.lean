@@ -7,7 +7,7 @@ open OpenAIVec.Execution (restoreOrder unseenKeys)
 
 inductive Failure where
   | arguments | format | preprocess | missing | collision | dtype
-  | count | transport | ids | conversion | emptyInput | namespaceTaken | cancelled
+  | count | transport | ids | conversion | emptyInput | namespaceTaken | warningAsError | cancelled
   deriving DecidableEq, Inhabited, Lean.ToJson
 
 inductive Dtype where
@@ -231,36 +231,53 @@ theorem append_retains_source (request : Request) (frame : Frame)
         subst output
         exact ⟨rfl, scatter_retains_source frame.rows converted rows aligned⟩
 
-def register (dataFrameTaken lazyFrameTaken : Bool) : (Bool × Bool) × Option Failure :=
-  if dataFrameTaken || lazyFrameTaken then ((dataFrameTaken, lazyFrameTaken), some .namespaceTaken)
-  else ((true, true), none)
+structure NamespaceSlots where
+  dataFrame : Bool
+  lazyFrame : Bool
+  series : Bool
 
-theorem namespace_collision_leaves_both_unchanged (dataFrameTaken lazyFrameTaken : Bool)
-    (conflict : (dataFrameTaken || lazyFrameTaken) = true) :
-    register dataFrameTaken lazyFrameTaken = ((dataFrameTaken, lazyFrameTaken), some .namespaceTaken) := by
+def register (slots : NamespaceSlots) : NamespaceSlots × Option Failure :=
+  if slots.dataFrame || slots.lazyFrame || slots.series then (slots, some .namespaceTaken)
+  else (⟨true, true, true⟩, none)
+
+theorem namespace_collision_leaves_slots_unchanged (slots : NamespaceSlots)
+    (conflict : (slots.dataFrame || slots.lazyFrame || slots.series) = true) :
+    register slots = (slots, some .namespaceTaken) := by
   simp [register, conflict]
 
-theorem free_namespaces_install_together : register false false = ((true, true), none) := rfl
-
 structure Registration where
-  ai : Bool × Bool
-  aio : Bool × Bool
+  ai : NamespaceSlots
+  aio : NamespaceSlots
   error : Option Failure
   warning : Option Failure
 
-def registerAccessors (ai aio : Bool × Bool) : Registration :=
-  let (ai, error) := register ai.1 ai.2
+def registerAccessors (ai aio : NamespaceSlots) (strict : Bool) : Registration :=
+  let (installedAi, error) := register ai
   if error.isSome then ⟨ai, aio, error, none⟩ else
-    let (aio, warning) := register aio.1 aio.2
-    ⟨ai, aio, none, warning⟩
+    let (installedAio, warning) := register aio
+    if strict && warning.isSome then ⟨ai, aio, some .warningAsError, none⟩
+    else ⟨installedAi, installedAio, none, warning⟩
 
-theorem sync_conflict_aborts_registration (ai aio : Bool × Bool) (taken : (ai.1 || ai.2) = true) :
-    registerAccessors ai aio = ⟨ai, aio, some .namespaceTaken, none⟩ := by
+theorem free_namespaces_install_together (strict : Bool) :
+    registerAccessors ⟨false, false, false⟩ ⟨false, false, false⟩ strict =
+      ⟨⟨true, true, true⟩, ⟨true, true, true⟩, none, none⟩ := by
+  simp [registerAccessors, register]
+
+theorem sync_conflict_aborts_registration (ai aio : NamespaceSlots) (strict : Bool)
+    (taken : (ai.dataFrame || ai.lazyFrame || ai.series) = true) :
+    registerAccessors ai aio strict = ⟨ai, aio, some .namespaceTaken, none⟩ := by
   simp [registerAccessors, register, taken]
 
-theorem async_conflict_keeps_sync_registration (aio : Bool × Bool) (taken : (aio.1 || aio.2) = true) :
-    registerAccessors (false, false) aio = ⟨(true, true), aio, none, some .namespaceTaken⟩ := by
-  simp [registerAccessors, register, taken]
+theorem async_conflict_keeps_sync_registration (aio : NamespaceSlots)
+    (taken : (aio.dataFrame || aio.lazyFrame || aio.series) = true) :
+    registerAccessors ⟨false, false, false⟩ aio false = ⟨⟨true, true, true⟩, aio, none, some .namespaceTaken⟩ := by
+  simp only [registerAccessors, namespace_collision_leaves_slots_unchanged aio taken] <;> rfl
+
+theorem async_conflict_as_error_leaves_namespaces_unchanged (aio : NamespaceSlots)
+    (taken : (aio.dataFrame || aio.lazyFrame || aio.series) = true) :
+    registerAccessors ⟨false, false, false⟩ aio true =
+      ⟨⟨false, false, false⟩, aio, some .warningAsError, none⟩ := by
+  simp only [registerAccessors, namespace_collision_leaves_slots_unchanged aio taken] <;> rfl
 
 namespace Async
 
@@ -468,11 +485,12 @@ private def probeJson (probe : Probe) : Json :=
     ("expected", Json.mkObj [("collects", toJson trace.collects), ("sent", toJson trace.sent),
       ("result", encodeOutput trace.result)])]
 
-private def namespaceProbe (id : String) (ai aio : Bool × Bool) : Json :=
-  let result := registerAccessors ai aio
-  Json.mkObj [("id", toJson id), ("taken", toJson [ai.1, ai.2, aio.1, aio.2]),
-    ("expected", Json.mkObj [("ai", toJson [result.ai.1, result.ai.2]),
-      ("aio", toJson [result.aio.1, result.aio.2]), ("error", toJson result.error), ("warning", toJson result.warning)])]
+private def namespaceProbe (id : String) (ai aio : NamespaceSlots) (strict : Bool := false) : Json :=
+  let flags := fun (slots : NamespaceSlots) => [slots.dataFrame, slots.lazyFrame, slots.series]
+  let result := registerAccessors ai aio strict
+  Json.mkObj [("id", toJson id), ("taken", toJson (flags ai ++ flags aio)), ("strict", toJson strict),
+    ("expected", Json.mkObj [("ai", toJson (flags result.ai)), ("aio", toJson (flags result.aio)),
+      ("error", toJson result.error), ("warning", toJson result.warning)])]
 
 private def asyncProbe (id operation mode : String) (deferred : Bool) (order : List String) : Json :=
   let inputs := [some "b", none, some "a", some "b", some "c"]
@@ -528,11 +546,16 @@ def cases : List (String × Json) := [
     { id := "conversion-failure", fault := "overflow", format := "overflow", rows := [some "b", some "a"] },
     { id := "no-parsed-response", rows := [some "b", some "no-parse", none, some "no-parse"] }
   ].map probeJson)),
-  ("POLARS-006", toJson [namespaceProbe "namespace-eager-taken" (true, false) (false, false),
-    namespaceProbe "namespace-lazy-taken" (false, true) (false, false),
-    namespaceProbe "namespace-free" (false, false) (false, false),
-    namespaceProbe "namespace-eager-async-taken" (false, false) (true, false),
-    namespaceProbe "namespace-lazy-async-taken" (false, false) (false, true)]),
+  ("POLARS-006", toJson [
+    namespaceProbe "namespace-eager-taken" ⟨true, false, false⟩ ⟨false, false, false⟩,
+    namespaceProbe "namespace-lazy-taken" ⟨false, true, false⟩ ⟨false, false, false⟩,
+    namespaceProbe "namespace-series-taken" ⟨false, false, true⟩ ⟨false, false, false⟩,
+    namespaceProbe "namespace-free" ⟨false, false, false⟩ ⟨false, false, false⟩,
+    namespaceProbe "namespace-eager-async-taken" ⟨false, false, false⟩ ⟨true, false, false⟩,
+    namespaceProbe "namespace-lazy-async-taken" ⟨false, false, false⟩ ⟨false, true, false⟩,
+    namespaceProbe "namespace-series-async-taken" ⟨false, false, false⟩ ⟨false, false, true⟩,
+    namespaceProbe "namespace-series-async-warning-as-error" ⟨false, false, false⟩ ⟨false, false, true⟩ true,
+    namespaceProbe "namespace-sync-conflict-takes-priority" ⟨false, false, true⟩ ⟨true, false, false⟩ true]),
   ("POLARS-007", toJson [
     asyncProbe "async-reversed-responses" "responses" "success" false ["a", "c", "b"],
     asyncProbe "async-reversed-embeddings" "embeddings" "success" true ["a", "c", "b"],
