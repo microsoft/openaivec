@@ -19,7 +19,7 @@ dependencies = [
     "aiohttp>=3.10.0",
     "azure-identity>=1.25.1",
     "certifi>=2026.10.18",
-    "duckdb>=1.0.0",
+    "duckdb>=1.4.1",
     "httpx>=0.28.1",
     "ipywidgets>=8.1.7",
     "numpy>=1.23.2",
@@ -36,6 +36,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "coverage>=7.18.0",
     "httpx[http2]>=0.28.1",
     "ipykernel>=6.29.5",
     "langdetect>=1.0.9",
@@ -68,6 +69,11 @@ spark = ["pyspark>=4.0.0"]
 
 [tool.ty.src]
 include = ["src/openaivec"]
+
+[tool.coverage.run]
+branch = true
+source = ["src/openaivec"]
+relative_files = true
 
 [tool.ruff]
 line-length = 120

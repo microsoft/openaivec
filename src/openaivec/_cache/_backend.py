@@ -21,9 +21,12 @@ import threading
 from collections import OrderedDict
 from collections.abc import Hashable, Iterator
 from dataclasses import dataclass, field
-from typing import Generic, Protocol, TypeVar, runtime_checkable
+from typing import Generic, Protocol, TypeVar, cast, runtime_checkable
 
 import duckdb
+from pydantic import BaseModel
+
+from openaivec._schema.cache import _INFERRED_RECORD_PREFIX, _pack_inferred, _unpack_inferred
 
 __all__: list[str] = []
 
@@ -255,8 +258,9 @@ class DuckDBCacheBackend(Generic[T]):
             row = self.conn.execute(f"SELECT value FROM {self._sql_table} WHERE key = ?", [encoded]).fetchone()
             if row is None:
                 raise KeyError(key)
+            value = self._unpack(row[0], {})
             self.touch_many([key])
-            return pickle.loads(row[0])
+            return value
 
     def __setitem__(self, key: object, value: T) -> None:
         self.put_many([(key, value)])
@@ -290,12 +294,13 @@ class DuckDBCacheBackend(Generic[T]):
                 ).fetchone()
                 if row is None:
                     raise KeyError("cache is empty")
+                key, value = _decode_key(row[0]), self._unpack(row[1], {})
                 self.conn.execute(f"DELETE FROM {self._sql_table} WHERE key = ?", [row[0]])
                 self.conn.execute("COMMIT")
             except Exception:
                 self.conn.execute("ROLLBACK")
                 raise
-            return _decode_key(row[0]), pickle.loads(row[1])
+            return key, value
 
     def keys(self) -> list[Hashable]:
         """Return all cache keys ordered by access time (oldest first)."""
@@ -322,14 +327,21 @@ class DuckDBCacheBackend(Generic[T]):
                     [encoded[start : start + _SQL_CHUNK_SIZE]],
                 ).fetchall()
                 blobs.update(rows)
-            return {key: pickle.loads(blobs[key]) for key in encoded if key in blobs}
+            models: dict[str, tuple[type[BaseModel], str]] = {}
+            return {key: self._unpack(blobs[key], models) for key in encoded if key in blobs}
+
+    @staticmethod
+    def _unpack(blob: bytes, models: dict[str, tuple[type[BaseModel], str]]) -> T:
+        if blob.startswith(_INFERRED_RECORD_PREFIX):
+            return cast(T, _unpack_inferred(blob, models))
+        return pickle.loads(blob)
 
     def put_many(self, items: list[tuple[Hashable, T]]) -> None:
         """Upsert entries in order in bounded SQL batches and one transaction."""
         self._put_many_encoded([(_encode_key(key), value) for key, value in items])
 
     def _put_many_encoded(self, items: list[tuple[str, T]]) -> None:
-        encoded = list({key: pickle.dumps(value) for key, value in items}.items())
+        encoded = list({key: _pack_inferred(value) or pickle.dumps(value) for key, value in items}.items())
         if not encoded:
             return
         with self._lock:

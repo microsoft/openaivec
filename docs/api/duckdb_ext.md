@@ -6,6 +6,10 @@ pandas features from DuckDB. Registration is scoped to the supplied connection.
 Each AI UDF keeps a bounded in-memory cache across its Arrow batches. A separate
 registration creates a separate cache.
 
+DuckDB 1.4.1 is the minimum supported version. Earlier releases lack Python
+modules used for UDF registration and type conversion (`duckdb.func` and
+`duckdb.sqltypes`).
+
 | pandas feature | DuckDB equivalent |
 | --- | --- |
 | `Series.ai.responses()` | `responses_udf()` |

@@ -83,3 +83,13 @@ are equal. With no present inputs, no embedding requests are sent.
 ::: openaivec.BatchEmbeddings
 
 ::: openaivec.AsyncBatchEmbeddings
+
+## Ownership of returned vectors
+
+Each `BatchEmbeddings.create()` or `AsyncBatchEmbeddings.create()` result
+contains one independently writable NumPy `float32` vector per input position.
+In-place edits do not affect duplicate rows, other vectors, or later cache hits.
+The cache still stores contiguous provider batches and deduplicates requests.
+The returned vectors use separate storage: their coordinate buffers occupy
+`4 * rows * dimensions` bytes, in addition to the cached vectors and NumPy
+array headers.

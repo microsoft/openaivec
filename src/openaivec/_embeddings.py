@@ -200,7 +200,8 @@ class BatchEmbeddings:
             inputs (list[str]): Input strings. Duplicates allowed.
 
         Returns:
-            list[NDArray[np.float32]]: Independent, writable copies aligned to ``inputs``.
+            list[NDArray[np.float32]]: Independent, writable vectors aligned to ``inputs``.
+                Mutating one vector does not affect other results or the cache.
         """
         rows = self.cache.map(inputs, _for_call(self, responses=False)._embed_chunk)
         return [row.copy() for row in rows]
@@ -356,7 +357,8 @@ class AsyncBatchEmbeddings:
             inputs (list[str]): Input strings. Duplicates allowed.
 
         Returns:
-            list[NDArray[np.float32]]: Independent, writable copies aligned to ``inputs``.
+            list[NDArray[np.float32]]: Independent, writable vectors aligned to ``inputs``.
+                Mutating one vector does not affect other results or the cache.
         """
         rows = await self.cache.map(inputs, _for_call(self, responses=False)._embed_chunk)
         return [row.copy() for row in rows]

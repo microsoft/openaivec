@@ -1,5 +1,4 @@
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
@@ -37,32 +36,6 @@ def test_batch_embeddings_embed_chunk_uses_shared_float32_conversion():
     assert len(rows) == 2
     assert all(row.dtype == np.float32 for row in rows)
     assert rows[0].base is rows[1].base
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("use_async", [False, True])
-async def test_create_isolates_duplicate_rows_and_cache_hits(use_async):
-    response = SimpleNamespace(
-        data=[SimpleNamespace(index=0, embedding=[1.0, 2.0]), SimpleNamespace(index=1, embedding=[3.0, 4.0])]
-    )
-    create = (AsyncMock if use_async else Mock)(return_value=response)
-    wrapper = AsyncBatchEmbeddings if use_async else BatchEmbeddings
-    client = wrapper(
-        client=SimpleNamespace(embeddings=SimpleNamespace(create=create)),
-        model_name="text-embedding-3-small",
-    )
-
-    inputs = ["a", "b", "a"]
-    rows = await client.create(inputs) if use_async else client.create(inputs)
-    rows[0] *= 2
-    rows[1][0] = -1
-    np.testing.assert_array_equal(rows[2], [1.0, 2.0])
-
-    hits = await client.create(inputs) if use_async else client.create(inputs)
-    np.testing.assert_array_equal(hits, [[1.0, 2.0], [3.0, 4.0], [1.0, 2.0]])
-    assert all(row.dtype == np.float32 for row in rows + hits)
-    create.assert_called_once()
-    assert create.call_args.kwargs["input"] == ["a", "b"]
 
 
 @pytest.mark.requires_api

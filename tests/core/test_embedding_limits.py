@@ -162,6 +162,62 @@ async def test_embedding_invalid_response_indices(asynchronous, indices):
     assert create.call_count == 2
 
 
+def _probe_embeddings(asynchronous, values):
+    def respond(**kwargs):
+        return SimpleNamespace(
+            data=[SimpleNamespace(index=index, embedding=values[text]) for index, text in enumerate(kwargs["input"])]
+        )
+
+    create = AsyncMock(side_effect=respond) if asynchronous else Mock(side_effect=respond)
+    client = SimpleNamespace(embeddings=SimpleNamespace(create=create))
+    wrapper = AsyncBatchEmbeddings if asynchronous else BatchEmbeddings
+    embedder = wrapper.of(client, "text-embedding-3-small", batch_size=4)
+
+    async def embed(inputs):
+        result = embedder.create(inputs)
+        return await result if asynchronous else result
+
+    return embed, create
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_mutating_one_embedding_does_not_change_duplicates_or_cache(asynchronous):
+    values = {"first": [1.0, 2.0], "second": [3.0, 4.0]}
+    embed, create = _probe_embeddings(asynchronous, values)
+    inputs = ["second", "first", "second"]
+    expected = [values[text] for text in inputs]
+
+    for cache_state in ("cold", "warm"):
+        result = await embed(inputs)
+        assert [row.tolist() for row in result] == expected, cache_state
+        assert all(row.dtype == np.float32 for row in result), cache_state
+
+        result[0] *= 2.0
+        result[1][0] = -1.0
+        result[2][1] = -2.0
+        assert [row.tolist() for row in result] == [[6.0, 8.0], [-1.0, 2.0], [3.0, -2.0]], cache_state
+
+    later = await embed(["first", "second"])
+    assert [row.tolist() for row in later] == [values["first"], values["second"]]
+    assert all(row.dtype == np.float32 for row in later)
+    create.assert_called_once_with(input=["second", "first"], model="text-embedding-3-small")
+
+
+@pytest.mark.asyncio
+async def test_embedding_results_against_lean(contract_cases):
+    for case in contract_cases["EMBEDDING_RESULTS"]:
+        for asynchronous in (False, True):
+            embed, create = _probe_embeddings(asynchronous, {"a": [1.0, 2.0], "b": [3.0, 4.0]})
+            edited = await embed(case["keys"])
+            if edited:
+                edited[case["index"]] += case["increment"]
+            later = await embed(case["later"])
+            assert [row.tolist() for row in edited] == case["edited"], case["id"]
+            assert [row.tolist() for row in later] == case["read"], case["id"]
+            assert [call.kwargs["input"] for call in create.call_args_list] == case["requests"], case["id"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("with_cache", [False, True])
