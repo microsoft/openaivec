@@ -285,3 +285,15 @@ def test_dataframe_fillna_fills_only_missing_rows_in_index_order(monkeypatch):
     assert pd.isna(result.loc[40, "name"])
     assert result.loc[20, "name"] == "Bob"
     assert result.loc[30, "name"] == "Alice"
+
+
+def test_dataframe_extract_preserves_int64_ids_with_missing():
+    values = [2**53, 2**53 + 1]
+    df = pd.DataFrame([{"item": {"id": values[0]}}, {"item": {"id": values[1]}}, {"item": None}], index=[10, 20, 30])
+    extracted = df.ai.extract("item")
+    assert list(extracted.index) == [10, 20, 30]
+    ids = extracted["item_id"]
+    assert str(ids.dtype) == "Int64"
+    assert [int(v) for v in ids[:2]] == values
+    assert ids.nunique() == 2
+    assert ids.isna().tolist() == [False, False, True]
