@@ -101,13 +101,18 @@ async def _run_parse_trace(monkeypatch, steps, asynchronous, inferred):
         result = await _parse(asynchronous, series, instructions, cache, None if inferred else models[field])
         assert work == step["work"]
         assert result.index.equals(series.index) and result.name == series.name
-        assert [x.model_dump() if x is not None else None for x in result] == [
-            {field: value} if value is not None else None for value in step["results"]
-        ]
+        expected = [{field: value} if value is not None else None for value in step["results"]]
+        assert [x.model_dump() if x is not None else None for x in result] == expected
         used_types = {type(x) for x in result if x is not None}
         assert len(used_types) == 1
         if not inferred:
             assert used_types == {models[field]}
+        for position, row in enumerate(result):
+            if row is not None:
+                setattr(row, field, "edited")
+                expected[position] = {field: "edited"}
+                assert [x.model_dump() if x is not None else None for x in result] == expected
+                break
 
 
 async def test_parse_cache_against_lean(monkeypatch, contract_cases):
@@ -249,6 +254,7 @@ class _IsolatedReview(BaseModel):
     summary: str
     tags: list[str]
     detail: _NestedDetail
+    _scratch: list[str] = PrivateAttr(default_factory=list)
 
 
 def _nested_schema(prompt: str) -> SchemaInferenceOutput:
@@ -323,6 +329,9 @@ async def test_parse_cache_isolates_mutable_models(monkeypatch, tmp_path, asynch
         first.iloc[0].detail.note = "edited-note"
         first.iloc[0].detail.items.append("changed-item")
         assert first.iloc[2].model_dump() == expected
+        if not inferred:
+            first.iloc[0]._scratch.append("changed")
+            assert first.iloc[2]._scratch == []
 
         mixed = await _parse(asynchronous, pd.Series(["x", "y", "x"]), instructions, cache, model)
         assert calls == [["none"], ["x"], ["y"]]
@@ -338,6 +347,8 @@ async def test_parse_cache_isolates_mutable_models(monkeypatch, tmp_path, asynch
         assert [row.model_dump() for row in hit] == [expected, expected]
         assert hit.iloc[0] is not hit.iloc[1]
         assert hit.iloc[0].detail is not hit.iloc[1].detail
+        if not inferred:
+            assert hit.iloc[0]._scratch == []
     finally:
         if backend is not None:
             backend.close()
@@ -390,9 +401,9 @@ async def test_parse_cache_isolates_models_with_unpicklable_private_attrs(monkey
 
 class _RoundTripEdgeModel(BaseModel):
     label: str = Field(validation_alias="in_label", serialization_alias="out_label")
-    count: int
+    count: int = Field(validation_alias="optional")
     nested: str = Field(validation_alias=AliasPath("meta", "nested"))
-    optional: str = "default"
+    optional: str = Field(default="default", validation_alias="opt")
     _guard: threading.Lock = PrivateAttr(default_factory=threading.Lock)
 
     @field_serializer("count")
@@ -412,7 +423,7 @@ class _LockedRoot(RootModel[list[_LockedDetail]]):
 def test_copy_parse_value_preserves_aliases_serializers_validators_fields_set_and_root():
     from openaivec._schema.cache import _copy_parse_value
 
-    item = _RoundTripEdgeModel.model_validate({"in_label": "ok", "count": 5, "meta": {"nested": "v"}})
+    item = _RoundTripEdgeModel.model_validate({"in_label": "ok", "optional": 5, "meta": {"nested": "v"}})
     copied = _copy_parse_value(item)
     assert copied is not item and copied._guard is not item._guard
     assert (copied.label, copied.count, copied.nested, copied.optional) == ("ok!", 5, "v", "default")
@@ -424,3 +435,62 @@ def test_copy_parse_value_preserves_aliases_serializers_validators_fields_set_an
     assert root_copy.root[0] is not root.root[0] and root_copy.root[0]._guard is not root.root[0]._guard
     root_copy.root[0].items.append("b")
     assert root.root[0].items == ["a"]
+
+
+class _ValidatedDetail(_LockedDetail):
+    _notes: list[str] = PrivateAttr(default=["fresh"])
+
+    @field_validator("note")
+    @classmethod
+    def mark_validated(cls, value: str) -> str:
+        return value + "!"
+
+    def model_post_init(self, context: object) -> None:
+        self.items.append("initialized")
+
+
+class _ValidatedItem(BaseModel):
+    details: list[_ValidatedDetail] = Field(alias="payload")
+    optional: str = "default"
+
+
+class _ExcludedItem(_ValidatedItem):
+    required: str = Field(exclude=True)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("excluded", [False, True])
+async def test_parse_cache_preserves_validated_fields_with_private_defaults(monkeypatch, asynchronous, excluded):
+    model = _ExcludedItem if excluded else _ValidatedItem
+    payload = {"payload": [{"note": "n1", "items": ["i1"]}]}
+    if excluded:
+        payload["required"] = "excluded from serialization"
+    calls = []
+
+    def provider(**kwargs):
+        rows = json.loads(kwargs["input"])["user_messages"]
+        calls.append([row["body"] for row in rows])
+        body = [{"id": row["id"], "body": payload} for row in rows]
+        return SimpleNamespace(output_parsed=kwargs["text_format"].model_validate({"assistant_messages": body}))
+
+    _install_parse(monkeypatch, provider, {})
+    cache = AsyncBatchCache(batch_size=0) if asynchronous else BatchCache(batch_size=0)
+    first = await _parse(asynchronous, pd.Series(["x", "x"]), "Summarize", cache, model)
+    first.iloc[0].details[0].items.append("changed")
+    first.iloc[0].details[0]._notes.append("changed")
+    hit = await _parse(asynchronous, pd.Series(["x"]), "Summarize", cache, model)
+
+    assert calls == [["x"]]
+    fields_set = {"details", "required"} if excluded else {"details"}
+    for row in [first.iloc[1], hit.iloc[0]]:
+        assert type(row) is model
+        detail = row.details[0]
+        assert type(detail) is _ValidatedDetail
+        assert detail.note == "n1!"
+        assert detail.items == ["i1", "initialized"]
+        assert detail._notes == ["fresh"]
+        assert detail._guard is not first.iloc[0].details[0]._guard
+        assert row.model_fields_set == fields_set
+        assert row.optional == "default"
+        if excluded:
+            assert row.required == payload["required"]

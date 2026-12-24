@@ -1,13 +1,16 @@
-import copy
 import json
 import pickle
+from collections import deque
+from collections.abc import Iterator
+from copy import deepcopy
 from hashlib import sha256
 from threading import Lock
 from typing import Any, TypeVar, cast
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
-from pydantic import BaseModel, ConfigDict, RootModel, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic._internal._model_construction import init_private_attributes
 
 from openaivec._schema.spec import ObjectSpec, _build_model, _InferredModel
 
@@ -104,48 +107,54 @@ def _parse_scope(
     return _PARSE_SCOPE_PREFIX + _digest((identity, schema, instructions, model_name, multimodal)) + ":"
 
 
-def _clone_parse_data(value: Any, memo: dict[int, Any]) -> Any:
-    obj_id = id(value)
-    if obj_id in memo:
-        return memo[obj_id]
+def _parse_models(value: object, seen: set[int]) -> Iterator[tuple[BaseModel, dict[str, Any]]]:
+    if id(value) in seen:
+        return
+    seen.add(id(value))
     if isinstance(value, BaseModel):
-        return _clone_parse_model(value, memo)
-    if type(value) is list:
-        out: list[Any] = []
-        memo[obj_id] = out
-        out.extend(_clone_parse_data(item, memo) for item in value)
-        return out
-    if type(value) is dict:
-        out_dict: dict[Any, Any] = {}
-        memo[obj_id] = out_dict
-        for k, v in value.items():
-            out_dict[_clone_parse_data(k, memo)] = _clone_parse_data(v, memo)
-        return out_dict
-    if type(value) is tuple:
-        return tuple(_clone_parse_data(item, memo) for item in value)
-    if type(value) is set:
-        return {_clone_parse_data(item, memo) for item in value}
-    return copy.deepcopy(value, memo)
+        fields = {name: value.__dict__[name] for name in type(value).model_fields if name in value.__dict__}
+        for item in fields.values():
+            yield from _parse_models(item, seen)
+        yield from _parse_models(getattr(value, "__pydantic_extra__", None), seen)
+        yield value, fields
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield from _parse_models(key, seen)
+            yield from _parse_models(item, seen)
+    elif isinstance(value, (list, tuple, set, frozenset, deque)):
+        for item in value:
+            yield from _parse_models(item, seen)
 
 
-def _clone_parse_model(value: BaseModel, memo: dict[int, Any]) -> BaseModel:
-    model_cls = type(value)
-    fields_set = set(value.model_fields_set)
-    if isinstance(value, RootModel):
-        return model_cls.model_construct(_clone_parse_data(value.root, memo), _fields_set=fields_set)
-    values = {k: _clone_parse_data(v, memo) for k, v in value.__dict__.items()}
-    if value.model_extra:
-        values.update({k: _clone_parse_data(v, memo) for k, v in value.model_extra.items()})
-    return model_cls.model_construct(_fields_set=fields_set, **values)
+def _copy_parse_model(value: BaseModel) -> BaseModel:
+    models: list[tuple[BaseModel, BaseModel]] = []
+    for model, fields in _parse_models(value, set()):
+        clone = object.__new__(type(model))
+        BaseModel.__setstate__(
+            clone,
+            {
+                "__dict__": fields,
+                "__pydantic_extra__": getattr(model, "__pydantic_extra__", None),
+                "__pydantic_fields_set__": model.model_fields_set.copy(),
+                "__pydantic_private__": None,
+            },
+        )
+        models.append((model, clone))
+    # Register nested clones before deepcopy reaches their process-local private state.
+    memo: dict[int, Any] = {id(model): clone for model, clone in models}
+    for model, clone in models:
+        object.__setattr__(clone, "__dict__", deepcopy(clone.__dict__, memo))
+        object.__setattr__(clone, "__pydantic_extra__", deepcopy(getattr(model, "__pydantic_extra__", None), memo))
+    for model, clone in models:
+        if type(model).__private_attributes__:
+            init_private_attributes(clone, None)
+    return models[-1][1]
 
 
 def _copy_parse_value(value: T | None) -> T | None:
-    if not isinstance(value, BaseModel):
-        return value
-    try:
-        return cast(T, value.model_copy(deep=True))
-    except TypeError:
-        return cast(T, _clone_parse_model(value, {}))
+    if isinstance(value, BaseModel):
+        return cast(T, _copy_parse_model(value))
+    return value
 
 
 def _restore_parse_types(model: type[T], values: list[T | None]) -> list[T | None]:

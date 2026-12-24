@@ -25,10 +25,22 @@ extraction for `"b"` and `"none"`, even while the old scope owns them. An
 absent result stored as `None` is still a hit. Non-null inferred results for a
 call conform to that call's resolved model.
 
+[#318](https://github.com/microsoft/openaivec/issues/318): Cache restoration
+gives each Pydantic result position a separate instance with independent
+**validated field data**, including nested models directly or through standard
+containers. Copies keep the resolved class and Pydantic's `model_fields_set`.
+They do not serialize or revalidate those fields, or rerun user `model_post_init`
+hooks. **Private defaults** are initialized anew, not copied from the cached
+instance. Valid non-model results such as `None` are unchanged. Other values
+within a model must support ordinary Python deep copying. DuckDB's pickle
+requirements for explicit models still apply.
+
 Lean models scope equality, in-flight exclusion and position, not Python
-class creation, digest implementation, scheduling or progress. The Python
-comparison observes the requested work and returned values; offline tests
-also exercise overlapping calls, both inference and explicit models.
+class creation, object ownership, digest implementation, scheduling or
+progress. The Python comparison observes requested work and returned values
+and checks that an edited result position does not change other positions or
+later cache hits. Offline tests also exercise overlapping calls, inferred
+and explicit models, and private defaults with and without persistence.
 
 ## INFERRED-CACHE: persistent values
 
@@ -154,6 +166,9 @@ it does not require a generated case group.
 | RC-G30 | Cache restoration | Return the result for each original position using its scoped key, whether it was just computed or previously stored. | PARSE |
 | RC-G31 | Trusted database | File accepted as a trusted source of Python pickle data, which may execute Python code when loaded. | INFERRED-CACHE |
 | RC-G32 | Inferred model | Generated Pydantic class whose fields and constraints come only from an object specification. | INFERRED-CACHE |
+| RC-G33 | Validated field data | Python values already accepted by Pydantic, including fields excluded from serialization and any retained extra fields; not private runtime state. | PARSE |
+| RC-G34 | Private defaults | Values initialized from a Pydantic `PrivateAttr` default or default factory, distinct from later changes to private attributes. | PARSE |
+| RC-G35 | Standard container | Python `dict`, `list`, `tuple`, `set`, `frozenset`, or `deque` whose contents are traversed for nested models. | PARSE |
 
 Identifiers and user-facing literals retain their API spelling. Terms in the
 issue links refer to those original discussions; they are not alternate names
