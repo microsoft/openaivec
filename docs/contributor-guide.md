@@ -2,6 +2,19 @@
 
 Refer to [AGENTS.md](https://github.com/microsoft/openaivec/blob/main/AGENTS.md) in the repository root for the authoritative contributor guide.
 
+## Contributors
+
+Thank you to everyone who contributes to openaivec. This alphabetical snapshot
+lists public accounts reported by GitHub and does not capture every contribution.
+
+- [@mangeshraut712](https://github.com/mangeshraut712)
+- [@microsoftopensource](https://github.com/microsoftopensource)
+- [@piroyoung](https://github.com/piroyoung)
+- [@tokihiko-tsurumoto](https://github.com/tokihiko-tsurumoto)
+
+See the [GitHub Contributors graph](https://github.com/microsoft/openaivec/graphs/contributors)
+for the current view.
+
 ## Validate documentation
 
 Use the [Lean and MkDocs build commands](https://github.com/microsoft/openaivec/tree/main/formal)
