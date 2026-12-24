@@ -527,6 +527,21 @@ def scalarType : Engine → Scalar → Option SqlType
   | .spark, .boolean => some (.atom "BooleanType")
   | .spark, _ => none
 
+theorem duckdb_default_structured_types :
+    scalarType .duckdb .integer = some (.atom "BIGINT") ∧
+      scalarType .duckdb .decimal = some (.atom "DECIMAL(38,18)") ∧
+      scalarType .duckdb .uuid = some (.atom "UUID") := ⟨rfl, rfl, rfl⟩
+
+def duckdbStructuredTypeCases : Lean.Json :=
+  let fields := [("signed_id", Scalar.integer), ("amount", Scalar.decimal), ("identifier", Scalar.uuid)]
+  let types := fields.map fun (name, scalar) =>
+    (name, match scalarType .duckdb scalar with
+      | some (.atom kind) => Lean.toJson kind
+      | _ => Lean.Json.null)
+  Lean.Json.arr #[Lean.Json.mkObj [
+    ("id", Lean.toJson "default-scalar-types"),
+    ("types", Lean.Json.mkObj types)]]
+
 mutual
   def sqlType (engine : Engine) : Annotation → Option SqlType
     | .scalar value => scalarType engine value

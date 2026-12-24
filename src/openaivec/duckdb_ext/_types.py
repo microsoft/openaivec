@@ -6,7 +6,7 @@ import types
 import typing
 from collections.abc import Sequence
 from datetime import date, datetime, time
-from decimal import Decimal
+from decimal import Context, Decimal, Inexact, InvalidOperation
 from enum import Enum
 from typing import Annotated, Any
 from uuid import UUID
@@ -130,13 +130,16 @@ def _serialize_for_duckdb(value: Any, arrow_type: pa.DataType | None = None, pat
         if not -(2**63) <= value < 2**63:
             raise ValueError(f"Field {path} cannot be represented as BIGINT: integer out of range")
     if isinstance(value, Decimal) and isinstance(arrow_type, pa.Decimal128Type):
+        precision, scale = arrow_type.precision, arrow_type.scale
+        error = f"Field {path} cannot be represented exactly as DECIMAL({precision},{scale})"
+        if not value.is_finite():
+            raise ValueError(error)
+        context = Context(prec=precision, Emin=-scale, Emax=precision, clamp=0, traps=[Inexact, InvalidOperation])
         try:
-            # Normalizing to the declared scale avoids inference from mixed-scale rows.
-            return pa.scalar(value, type=arrow_type).as_py()
-        except (pa.ArrowException, ValueError, OverflowError) as exc:
-            raise ValueError(
-                f"Field {path} cannot be represented exactly as DECIMAL({arrow_type.precision},{arrow_type.scale})"
-            ) from exc
+            # Validate the full coefficient before Arrow's fixed-width conversion.
+            return value.quantize(Decimal((0, (1,), -scale)), context=context)
+        except (Inexact, InvalidOperation) as exc:
+            raise ValueError(error) from exc
     return value
 
 
