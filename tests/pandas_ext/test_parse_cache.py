@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 from openai import AsyncOpenAI, OpenAI
-from pydantic import create_model
+from pydantic import BaseModel, create_model
 
 from openaivec import pandas_ext
 from openaivec._cache import AsyncBatchCache, BatchCache, DuckDBCacheBackend
@@ -228,3 +228,106 @@ def test_nonimportable_explicit_duckdb_format_fails_before_extraction(monkeypatc
             )
     finally:
         backend.close()
+
+
+class _NestedDetail(BaseModel):
+    note: str
+    items: list[str]
+
+
+class _IsolatedReview(BaseModel):
+    summary: str
+    tags: list[str]
+    detail: _NestedDetail
+
+
+def _nested_schema(prompt: str) -> SchemaInferenceOutput:
+    return SchemaInferenceOutput(
+        instructions="infer",
+        examples_summary="text",
+        examples_instructions_alignment="extract",
+        object_spec=ObjectSpec(
+            name="IsolatedReview",
+            fields=[
+                FieldSpec(name="summary", type="string", description="Summary"),
+                FieldSpec(name="tags", type="string_array", description="Tags"),
+                FieldSpec(
+                    name="detail",
+                    type="object",
+                    description="Details",
+                    object_spec=ObjectSpec(
+                        name="NestedDetail",
+                        fields=[
+                            FieldSpec(name="note", type="string", description="Note"),
+                            FieldSpec(name="items", type="string_array", description="Items"),
+                        ],
+                    ),
+                ),
+            ],
+        ),
+        inference_prompt=prompt,
+    )
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("inferred", [False, True])
+@pytest.mark.parametrize("backend_kind", ["memory", "duckdb"])
+async def test_parse_cache_isolates_mutable_models(monkeypatch, tmp_path, asynchronous, inferred, backend_kind):
+    expected = {"summary": "OK", "tags": ["t1"], "detail": {"note": "n1", "items": ["i1"]}}
+    calls: list[list[str]] = []
+
+    def provider(**kwargs):
+        rows = json.loads(kwargs["input"])["user_messages"]
+        calls.append([row["body"] for row in rows])
+        if [row["body"] for row in rows] == ["none"]:
+            return SimpleNamespace(output_parsed=None)
+        return SimpleNamespace(
+            output_parsed=kwargs["text_format"].model_validate(
+                {"assistant_messages": [{"id": row["id"], "body": expected} for row in rows]}
+            )
+        )
+
+    _install_parse(monkeypatch, provider, {"nested": _nested_schema("Summarize")})
+    backend = DuckDBCacheBackend.of(str(tmp_path / "isolate.duckdb")) if backend_kind == "duckdb" else None
+    try:
+        cache_kwargs = {"batch_size": 0, **({"cache": backend} if backend is not None else {})}
+        cache = AsyncBatchCache(**cache_kwargs) if asynchronous else BatchCache(**cache_kwargs)
+        model = None if inferred else _IsolatedReview
+        instructions = "nested" if inferred else "Summarize"
+
+        empty = await _parse(asynchronous, pd.Series(["none"]), instructions, cache, model)
+        assert empty.iloc[0] is None
+        first = await _parse(asynchronous, pd.Series(["x", "none", "x"], index=[1, 2, 3]), instructions, cache, model)
+        assert calls == [["none"], ["x"]]
+        assert first.iloc[1] is None
+        assert first.iloc[0] is not first.iloc[2]
+        assert first.iloc[0].tags is not first.iloc[2].tags
+        assert first.iloc[0].detail is not first.iloc[2].detail
+        assert first.iloc[0].detail.items is not first.iloc[2].detail.items
+        assert type(first.iloc[0]) is type(first.iloc[2])
+        if not inferred:
+            assert type(first.iloc[0]) is _IsolatedReview
+
+        first.iloc[0].summary = "edited"
+        first.iloc[0].tags.append("changed")
+        first.iloc[0].detail.note = "edited-note"
+        first.iloc[0].detail.items.append("changed-item")
+        assert first.iloc[2].model_dump() == expected
+
+        mixed = await _parse(asynchronous, pd.Series(["x", "y", "x"]), instructions, cache, model)
+        assert calls == [["none"], ["x"], ["y"]]
+        assert [row.model_dump() for row in mixed] == [expected, expected, expected]
+        assert mixed.iloc[0] is not mixed.iloc[2]
+        assert mixed.iloc[0].detail is not mixed.iloc[2].detail
+        mixed.iloc[0].summary = "edited-again"
+        mixed.iloc[0].detail.items.append("changed-again")
+        assert mixed.iloc[2].model_dump() == expected
+
+        hit = await _parse(asynchronous, pd.Series(["x", "x"]), instructions, cache, model)
+        assert calls == [["none"], ["x"], ["y"]]
+        assert [row.model_dump() for row in hit] == [expected, expected]
+        assert hit.iloc[0] is not hit.iloc[1]
+        assert hit.iloc[0].detail is not hit.iloc[1].detail
+    finally:
+        if backend is not None:
+            backend.close()

@@ -2,7 +2,7 @@ import json
 import pickle
 from hashlib import sha256
 from threading import Lock
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
@@ -103,17 +103,26 @@ def _parse_scope(
     return _PARSE_SCOPE_PREFIX + _digest((identity, schema, instructions, model_name, multimodal)) + ":"
 
 
+def _copy_parse_value(value: T | None) -> T | None:
+    if isinstance(value, BaseModel):
+        return cast(T, value.model_copy(deep=True))
+    return value
+
+
 def _restore_parse_types(model: type[T], values: list[T | None]) -> list[T | None]:
     if not isinstance(model, type) or _inferred_spec(model) is None:
-        return values
+        return [_copy_parse_value(value) for value in values]
     adapter: TypeAdapter[T] = TypeAdapter(model)
     schema = adapter.json_schema()
     converted: dict[int, T] = {}
     checked: set[type] = set()
     result: list[T | None] = []
     for value in values:
-        if value is None or type(value) is model:
-            result.append(value)
+        if value is None:
+            result.append(None)
+            continue
+        if type(value) is model:
+            result.append(_copy_parse_value(value))
             continue
         if not isinstance(value, _InferredModel):
             raise ValueError("Cached value does not belong to the resolved inferred schema")
@@ -121,7 +130,11 @@ def _restore_parse_types(model: type[T], values: list[T | None]) -> list[T | Non
             if type(value).model_json_schema() != schema:
                 raise ValueError("Cached value does not belong to the resolved inferred schema")
             checked.add(type(value))
-        if id(value) not in converted:
-            converted[id(value)] = adapter.validate_json(json.dumps(value.model_dump(mode="json")), strict=True)
-        result.append(converted[id(value)])
+        key = id(value)
+        if key not in converted:
+            restored = adapter.validate_json(json.dumps(value.model_dump(mode="json")), strict=True)
+            converted[key] = restored
+            result.append(restored)
+        else:
+            result.append(_copy_parse_value(converted[key]))
     return result

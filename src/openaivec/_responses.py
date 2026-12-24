@@ -27,7 +27,7 @@ from openaivec._multimodal import (
 )
 from openaivec._payload import _for_call
 from openaivec._retry import RetryPolicy, call_with_retry, call_with_retry_async, retry_deadline
-from openaivec._schema.cache import _parse_scope, _restore_parse_types
+from openaivec._schema.cache import _copy_parse_value, _parse_scope, _restore_parse_types
 
 __all__ = [
     "AsyncBatchResponses",
@@ -795,7 +795,7 @@ class BatchResponses(Generic[ResponseFormat]):
             scoped_keys, mapper = _scope_inputs(keys, scope, bound._predict_chunk)
             results = _restore_parse_types(self.response_format, self.cache.map(scoped_keys, mapper))
         else:
-            results = self.cache.map(keys, bound._predict_chunk)
+            results = [_copy_parse_value(value) for value in self.cache.map(keys, bound._predict_chunk)]
         if self.multimodal:
             _ensure_files_unchanged(keys)
         return results
@@ -1236,7 +1236,7 @@ class AsyncBatchResponses(Generic[ResponseFormat]):
             scoped_keys, mapper = _scope_inputs(keys, scope, bound._predict_chunk)
             results = _restore_parse_types(self.response_format, await self.cache.map(scoped_keys, mapper))
         else:
-            results = await self.cache.map(keys, bound._predict_chunk)
+            results = [_copy_parse_value(value) for value in await self.cache.map(keys, bound._predict_chunk)]
         if self.multimodal:
             _ensure_files_unchanged(keys)
         return results
