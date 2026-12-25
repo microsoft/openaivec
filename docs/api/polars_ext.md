@@ -1,7 +1,7 @@
 # Polars extension
 
 The Polars integration supports [Issue #294](https://github.com/microsoft/openaivec/issues/294):
-batching, caching, and deduplication for `DataFrame`, `LazyFrame`, and `Series`.
+batching, caching, and deduplication for `DataFrame`, `LazyFrame`, `Series`, and `Expr`.
 
 ## POLARS-006: Installation and namespaces
 
@@ -14,18 +14,26 @@ conflict exists, the import raises `RuntimeError` without registering any names.
 an `.aio` namespace conflict exists, the import issues a `RuntimeWarning` and
 registers only `.ai` on all three classes. No existing `.aio` name is replaced,
 and no new `.aio` name is registered. If the warning is treated as an error,
-all namespaces remain unchanged. `pl.Expr` is not extended.
+all namespaces remain unchanged. These six slots on `DataFrame`, `LazyFrame`,
+and `Series` are the namespace contract checked by `formal/OpenAIVec/Polars.lean`.
+
+`pl.Expr` additionally gets a synchronous `.ai` namespace with `responses`,
+`task`, and `embeddings`. It is not part of the six-slot contract: if `pl.Expr.ai`
+is already in use, the import issues a `RuntimeWarning` and does not overwrite
+it, while the frame and `Series` namespaces are still registered. `pl.Expr.aio`
+is never registered.
 
 ## POLARS-001: API and execution boundary
 
-| `DataFrame` | `LazyFrame` | `Series` |
-| --- | --- | --- |
-| `.ai.responses` | `.ai.collect_responses` | `.ai.responses` |
-| `.ai.task` | `.ai.collect_task` | `.ai.task` |
-| `.ai.embeddings` | `.ai.collect_embeddings` | `.ai.embeddings` |
+| `DataFrame` | `LazyFrame` | `Series` | `Expr` |
+| --- | --- | --- | --- |
+| `.ai.responses` | `.ai.collect_responses` | `.ai.responses` | `.ai.responses` |
+| `.ai.task` | `.ai.collect_task` | `.ai.task` | `.ai.task` |
+| `.ai.embeddings` | `.ai.collect_embeddings` | `.ai.embeddings` | `.ai.embeddings` |
 
 Use `.ai` for synchronous calls. Use the same method names on `.aio` and
-`await` the result for asynchronous calls. The `.aio` methods also accept
+`await` the result for asynchronous calls on `DataFrame`, `LazyFrame`, and
+`Series`; `Expr` has no `.aio` namespace. The `.aio` methods also accept
 `max_concurrency`. See the [API reference](#api-reference) for signatures,
 parameters, and return types.
 
@@ -41,6 +49,12 @@ argument checks precede worker submission. Frame or series preparation (includin
 `collect()`) and output construction run in a worker thread. Inference uses the
 async SDK on the event loop. There is no conversion to pandas.
 
+An `Expr` method returns a new `pl.Expr` built with `map_batches` that applies
+the same `Series` processing to each evaluated series. Its output name follows
+the input expression; use `alias()` to rename it. Local argument checks happen
+when the expression is built, while input dtype checks and inference happen when
+Polars evaluates it.
+
 Filter and project before calling a `collect_*` method. Only the selected input
 column's values are sent as row data. To use several columns, explicitly build a
 string input column, for example with `pl.struct(...).struct.json_encode()`.
@@ -48,6 +62,16 @@ There is no inference UDF in the plan: `explain()` and `collect_schema()` do not
 send inference API requests through this extension. A preprocessing failure
 also sends no inference API requests through this extension. These guarantees
 do not apply to Polars I/O or user-defined functions already in the plan.
+
+`Expr.ai` is different: it intentionally creates a Python inference UDF inside
+the plan via `map_batches`. Building the expression does not send API requests,
+but evaluating it does. Polars may evaluate an expression in several chunks,
+for example under streaming or chunked lazy execution, so `map_batches` can be
+called more than once. Batching, caching, and deduplication are scoped to each
+call, not shared across chunks; row order and null positions are preserved
+within each call and therefore across the result. Use `DataFrame.ai` or
+`LazyFrame.ai.collect_*` when a single operation-owned cache over all
+materialized rows and no inference UDF in the plan are required.
 
 ```python
 import polars as pl
@@ -91,6 +115,9 @@ column never replaces an existing column. Missing names and collisions raise
 For `Series`, the input series itself must have `String` or `Null` dtype.
 Passing `column` raises `TypeError`. `output` is an optional string naming the
 output series, not an output column: it may be empty or match the input series name.
+For `Expr`, the evaluated series must have `String` or `Null` dtype; passing
+`column` or `output` as an SDK keyword argument raises `TypeError` because the
+expression itself selects the input and `alias()` names the result.
 
 For `responses` and `task`, the response format `str` yields `String`,
 including for `PreparedTask(..., response_format=str)`. A Pydantic `BaseModel`
@@ -129,6 +156,9 @@ maps `"b"` to `"B"` and `"a"` to `"A"`; the output column or output series conta
 `["B", null, "A", "B"]`. A batch can require more than one real request because
 of provider limits or retries. There is no exactly-once request guarantee.
 
+For `Expr.ai`, each `map_batches` call has its own cache, so duplicates in
+different chunks are not deduplicated across chunks.
+
 | Option | Behavior |
 | --- | --- |
 | `batch_size=None` | Use core auto-tuning. Positive integers set a fixed batch size; nonpositive integers select all remaining inputs for one cache batch, subject to core request limits. Booleans are not accepted. |
@@ -156,10 +186,12 @@ duplicate inputs. A mismatched result count raises `ValueError` before restoring
 row positions. For `responses` and `task`, only a `None` result from the core
 means no parsed response; its output is `null`. Transport errors, response ID
 or count mismatches, and conversion errors propagate. No partial `DataFrame`
-or `Series` is returned. Requests already sent are not guaranteed to be cancelled.
+or `Series` is returned, and an `Expr` evaluation propagates the failure instead
+of returning a partial result. Requests already sent are not guaranteed to be cancelled.
 
 ## POLARS-007: Asynchronous concurrency and cancellation
 
+`.aio` is available on `DataFrame`, `LazyFrame`, and `Series`, not `Expr`.
 `max_concurrency` caps in-flight requests within one `.aio` operation, not
 across operations. It is separate from `batch_size`: several batches can
 overlap, but one batch may send sequential requests because of provider limits
@@ -232,6 +264,18 @@ translated = words.ai.responses("Translate to French", output="translated", reas
 async def embed_words(words: pl.Series) -> pl.Series:
     return await words.aio.embeddings(output="embedding", batch_size=32, max_concurrency=4)
 ```
+
+An `Expr` keeps the input expression's name; use `alias()` to rename the result:
+
+```python
+translated = reviews.select(
+    pl.col("review").ai.responses("Translate to French").alias("translation")
+)
+```
+
+Omit `output` on expressions; `output` and `column` are not accepted as keyword
+arguments. Prefer `DataFrame.ai` or `LazyFrame.ai.collect_*` when deduplication
+across the whole input matters.
 
 ## API reference
 
@@ -307,6 +351,18 @@ async def embed_words(words: pl.Series) -> pl.Series:
       show_source: false
       members: [responses, task, embeddings]
 
+### `Expr.ai`
+
+::: openaivec.polars_ext._ExprAI
+    options:
+      heading_level: 4
+      show_root_heading: false
+      show_root_toc_entry: false
+      show_category_heading: false
+      show_bases: false
+      show_source: false
+      members: [responses, task, embeddings]
+
 ## Glossary
 
 | ID | Term | Meaning | Used in |
@@ -333,7 +389,7 @@ async def embed_words(words: pl.Series) -> pl.Series:
 | P-20 | no parsed response | The core returns Python `None` for a non-`null` input; this is not an exception or an input `null`. | POLARS-005 |
 | P-21 | dtype | A Polars column, series, or field type. `String`, `Null`, `Boolean`, `Int64`, `Float64`, `Float32`, `List`, and `Struct` are Polars names, not Python annotations. | POLARS-002, 003 |
 | P-22 | Struct field | A named value within a `Struct`; its name and type come from a declared response model field. | POLARS-003 |
-| P-23 | `.ai` namespace | The class-level Polars extension name for synchronous calls, installed on `DataFrame`, `LazyFrame`, and `Series`. An `.ai` conflict prevents import. | POLARS-001, 006 |
+| P-23 | `.ai` namespace | The class-level Polars extension name for synchronous calls, installed on `DataFrame`, `LazyFrame`, and `Series`, and on `Expr` when free. A conflict on `DataFrame`, `LazyFrame`, or `Series` prevents import; a conflict on `Expr` warns and skips only the `Expr` namespace. | POLARS-001, 006 |
 | P-24 | response ID | The core's identifier for matching a provider response to a request input, not a row position. | POLARS-005 |
 | P-25 | embedding | A numeric vector stored as `List(Float32)`. Dimension is the number of values in one vector, not part of its dtype. See [E-02](embeddings.md#glossary-for-output-columns) for the typed value buffer. | POLARS-001 to 004; EMBED-COLUMN-001 |
 | P-26 | SDK option | A keyword argument forwarded to the SDK; transport retries, validation corrections, and request limits have separate controls. The `extra_body` and Responses `text` mappings are copied during local argument checks. | POLARS-002, 004, 005 |
@@ -347,7 +403,7 @@ async def embed_words(words: pl.Series) -> pl.Series:
 | P-34 | request limit | A provider item or token bound applied by the core to requests, not a count of the input row positions. | POLARS-002, 004 |
 | P-35 | transport retry | A retry of a real request after a retryable transport failure, distinct from a validation correction for a malformed response. | POLARS-004, 005 |
 | P-36 | optional extra | The optional dependency set selected by `openaivec[polars]`; installing it alone does not register either namespace. | POLARS-006 |
-| P-37 | inference UDF | A user-defined function that would send inference requests from inside a Polars plan. This extension does not create one. | POLARS-001 |
+| P-37 | inference UDF | A user-defined function that sends inference requests from inside a Polars plan. Frame and `Series` accessors do not create one; `Expr.ai` creates one with `map_batches`. | POLARS-001 |
 | P-38 | public OpenAI model ID | A model identifier for the public OpenAI API; it does not establish availability in Azure or Fabric. | POLARS-004 |
 | P-39 | Azure deployment name | The name of a deployment in the caller's Azure OpenAI resource. It is the model setting for Azure requests. | POLARS-004 |
 | P-40 | validation correction | An additional Responses attempt prompted by a failed structured-output validation. It is not a transport retry. | POLARS-004 |
@@ -361,7 +417,7 @@ async def embed_words(words: pl.Series) -> pl.Series:
 | P-48 | queued batch | A batch waiting for a batch worker or a slot, not yet admitted for inference. | POLARS-007 |
 | P-49 | slot | Capacity for one batch's sequential inference work within `max_concurrency`. | POLARS-007 |
 | P-50 | completion order | The order in which requests finish, distinct from the order in which they reach the provider and from the row order of the result. | POLARS-007 |
-| P-51 | namespace conflict | The `.ai` or `.aio` name is already present on at least one of `DataFrame`, `LazyFrame`, or `Series`. Existing names are never overwritten. An `.ai` conflict takes priority over an `.aio` conflict. | POLARS-006 |
+| P-51 | namespace conflict | The `.ai` or `.aio` name is already present on at least one of `DataFrame`, `LazyFrame`, or `Series`, or `.ai` is already present on `Expr`. Existing names are never overwritten. A frame, lazy, or series `.ai` conflict takes priority over an `.aio` conflict; an `Expr` `.ai` conflict warns and skips the `Expr` namespace. | POLARS-006 |
 | P-52 | rate limit | A bound on requests or tokens during a period, such as a minute, not a bound on in-flight requests. | POLARS-007 |
 | P-53 | batch failure | An error the core does not recover from within a batch. It is distinct from a request that succeeds after a retry, no parsed response, and caller cancellation. | POLARS-007 |
 | P-54 | `Series` | A materialized, named sequence of Polars values. An input series is the receiver of the operation; its values and name are unchanged. | POLARS-001 to 007 |
@@ -372,3 +428,5 @@ async def embed_words(words: pl.Series) -> pl.Series:
 | P-59 | preparation | Local work between local argument checks and inference. It materializes a lazy plan, checks the input dtype and frame column names as applicable, and gathers input values. For `.aio` this work runs in a worker thread. | POLARS-001, 007 |
 | P-60 | `batch_size` | A cache batch setting, not a request limit. `None` enables auto-tuning; a positive integer fixes the size; a nonpositive integer selects all remaining inputs, subject to core request limits. Booleans are not integers for this setting. | POLARS-004, 007 |
 | P-61 | `show_progress` | A boolean switch for the progress display. The display appears only in a notebook environment with `show_progress=True`. | POLARS-004 |
+| P-62 | `Expr` | A Polars expression that produces an output column when evaluated in `select` or `with_columns`. `Expr.ai` runs inference as a Python UDF via `map_batches` and has no `.aio` counterpart. | POLARS-001, 003 to 006 |
+| P-63 | chunked evaluation | Splitting an expression's input into multiple `map_batches` calls during one query, for example under streaming execution. Each `Expr.ai` call has its own cache, so deduplication does not span chunks. | POLARS-001, 004 |

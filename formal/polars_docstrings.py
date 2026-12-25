@@ -11,7 +11,15 @@ class PolarsMethodAliases(Extension):
             return
 
         prefix = f"{mod.path}."
-        for name in ("_DataFrameAI", "_LazyFrameAI", "_SeriesAI", "_DataFrameAIO", "_LazyFrameAIO", "_SeriesAIO"):
+        for name in (
+            "_DataFrameAI",
+            "_LazyFrameAI",
+            "_SeriesAI",
+            "_ExprAI",
+            "_DataFrameAIO",
+            "_LazyFrameAIO",
+            "_SeriesAIO",
+        ):
             namespace = mod[name]
             for attribute in list(namespace.attributes.values()):
                 value = attribute.value
