@@ -418,7 +418,8 @@ def _namespace_observation(taken, *, strict=False):
                         assert event.category is RuntimeWarning and ".aio is already in use" in str(event.message)
                         warning = "namespaceTaken"
                 assert all(getattr(owner, name) is Other for owner, _, name in occupied)
-                assert not any(hasattr(pl.Expr, name) for name in ("ai", "aio"))
+                assert hasattr(pl.Expr, "ai") == (error is None)
+                assert not hasattr(pl.Expr, "aio")
                 print(json.dumps({
                     name: [hasattr(owner, name) for owner, _ in owners]
                     for name in ("ai", "aio")
@@ -1354,3 +1355,252 @@ class TestSeriesAsync:
             assert actual.name == "text"
             assert actual.dtype == expected.dtype
             assert actual.to_list() == expected.to_list()
+
+
+class TestExprSync:
+    @pytest.mark.parametrize("operation", ["responses", "task", "embeddings"])
+    def test_expr_matches_series_and_frame_results(self, sdk, operation):
+        frame = pl.DataFrame({"text": ["b", None, "a", "b"], "n": [1, 2, 3, 4]})
+        expr = {
+            "responses": lambda: pl.col("text").ai.responses("echo", batch_size=1, show_progress=False),
+            "task": lambda: pl.col("text").ai.task(PreparedTask("echo", str), batch_size=1, show_progress=False),
+            "embeddings": lambda: pl.col("text").ai.embeddings(batch_size=1, show_progress=False),
+        }[operation]()
+
+        result = frame.select(expr)
+        with_columns = frame.with_columns(expr.alias("out"))
+        expected = frame.get_column("text")
+        expected = {
+            "responses": lambda: expected.ai.responses("echo", batch_size=1, show_progress=False),
+            "task": lambda: expected.ai.task(PreparedTask("echo", str), batch_size=1, show_progress=False),
+            "embeddings": lambda: expected.ai.embeddings(batch_size=1, show_progress=False),
+        }[operation]()
+
+        assert result.columns == ["text"]
+        assert result.get_column("text").name == "text"
+        assert result.get_column("text").dtype == expected.dtype
+        assert result.get_column("text").to_list() == expected.to_list()
+        assert with_columns.columns == ["text", "n", "out"]
+        assert with_columns.get_column("out").to_list() == expected.to_list()
+        assert with_columns.get_column("text").to_list() == frame.get_column("text").to_list()
+        sdk.close.assert_not_called()
+
+    def test_expr_responses_and_task_with_structured_output(self, sdk):
+        sdk.responses.parse.side_effect = _structured
+        frame = pl.DataFrame({"review": ["I love this product!", "This is terrible", None]})
+        dtype = pl.Struct({"sentiment": pl.String, "confidence": pl.Float64})
+        expected = [
+            {"sentiment": "positive", "confidence": 0.9},
+            {"sentiment": "negative", "confidence": 0.9},
+            None,
+        ]
+
+        responses = frame.select(
+            pl.col("review").ai.responses("classify", response_format=_Sentiment, batch_size=1, show_progress=False)
+        ).get_column("review")
+        task = frame.select(
+            pl.col("review")
+            .ai.task(PreparedTask("classify", _Sentiment), batch_size=1, show_progress=False)
+            .alias("sentiment")
+        ).get_column("sentiment")
+
+        for result, name in [(responses, "review"), (task, "sentiment")]:
+            assert result.name == name
+            assert result.dtype == dtype
+            assert result.to_list() == expected
+        assert _sent(sdk, "responses") == [
+            ["I love this product!"],
+            ["This is terrible"],
+            ["I love this product!"],
+            ["This is terrible"],
+        ]
+
+    def test_expr_sdk_options_and_batching(self, sdk):
+        frame = pl.DataFrame({"text": ["apple", "banana", "cherry"]})
+        result = frame.select(
+            pl.col("text").ai.responses("echo", batch_size=1, show_progress=False, reasoning={"effort": "none"})
+        )
+        assert result.get_column("text").to_list() == ["APPLE", "BANANA", "CHERRY"]
+        assert sdk.responses.parse.call_args.kwargs["reasoning"] == {"effort": "none"}
+        assert sdk.responses.parse.call_args.kwargs["model"] == "fake-responses-deployment"
+        assert _sent(sdk, "responses") == [["apple"], ["banana"], ["cherry"]]
+
+        sdk.embeddings.create.reset_mock()
+        embedded = frame.select(
+            pl.col("text").ai.embeddings(batch_size=0, show_progress=False, dimensions=2)
+        ).get_column("text")
+        assert embedded.dtype == pl.List(pl.Float32)
+        assert embedded.to_list() == [[97.0, 5.0], [98.0, 6.0], [99.0, 6.0]]
+        assert sdk.embeddings.create.call_args.kwargs["dimensions"] == 2
+        assert sdk.embeddings.create.call_args.kwargs["model"] == "fake-embeddings-deployment"
+        assert _sent(sdk, "embeddings") == [["apple", "banana", "cherry"]]
+
+    def test_expr_empty_and_all_null_without_client(self, monkeypatch):
+        def unexpected(kind):
+            pytest.fail(f"Resolved a provider dependency for {kind}")
+
+        monkeypatch.setattr(CONTAINER, "resolve", unexpected)
+        empty = pl.DataFrame({"text": pl.Series([], dtype=pl.String)})
+        nulls = pl.DataFrame({"text": [None, None]})
+        for frame in (empty, nulls):
+            for result, dtype in [
+                (frame.select(pl.col("text").ai.responses("echo")), pl.String),
+                (
+                    frame.select(pl.col("text").ai.responses("echo", response_format=_Sentiment)),
+                    pl.Struct({"sentiment": pl.String, "confidence": pl.Float64}),
+                ),
+                (frame.select(pl.col("text").ai.task(PreparedTask("echo", str))), pl.String),
+                (frame.select(pl.col("text").ai.embeddings()), pl.List(pl.Float32)),
+            ]:
+                assert result.columns == ["text"]
+                assert result.get_column("text").dtype == dtype
+                assert len(result) == len(frame)
+
+    def test_expr_no_parsed_response_becomes_null(self, sdk):
+        sdk.responses.parse.side_effect = lambda **kwargs: SimpleNamespace(output_parsed=None)
+        frame = pl.DataFrame({"text": ["a", "b"]})
+        result = frame.select(pl.col("text").ai.responses("echo", batch_size=1, show_progress=False))
+        assert result.get_column("text").to_list() == [None, None]
+        assert result.get_column("text").dtype == pl.String
+
+    def test_expr_chunked_evaluation_scopes_cache_per_chunk(self, sdk, monkeypatch):
+        original = pl.Expr.map_batches
+
+        def chunked_map_batches(expr, function, return_dtype=None, **kwargs):
+            def split(series):
+                return pl.concat([function(part) for part in (series.slice(0, 2), series.slice(2))], rechunk=True)
+
+            return original(expr, split, return_dtype=return_dtype, **kwargs)
+
+        monkeypatch.setattr(pl.Expr, "map_batches", chunked_map_batches)
+        frame = pl.DataFrame({"text": ["b", None, "a", "b"]})
+        result = frame.select(pl.col("text").ai.responses("echo", batch_size=1, show_progress=False))
+
+        assert result.get_column("text").to_list() == ["B", None, "A", "B"]
+        assert _sent(sdk, "responses") == [["b"], ["a"], ["b"]]
+
+    def test_expr_embedding_failure_releases_cache(self, sdk, monkeypatch):
+        close = BatchCache.close
+        released = []
+
+        def track_close(cache):
+            released.append(len(cache.cache))
+            close(cache)
+            assert not len(cache.cache)
+
+        monkeypatch.setattr(BatchCache, "close", track_close)
+        frame = pl.DataFrame({"text": ["ok", None, "", "ok"]})
+        with pytest.raises(ValueError, match="empty|exceeds"):
+            frame.select(pl.col("text").ai.embeddings(batch_size=1, show_progress=False))
+        assert _sent(sdk, "embeddings") == [["ok"]]
+        assert released == [1]
+        sdk.close.assert_not_called()
+
+    def test_expr_bad_core_result_count_raises(self, sdk, monkeypatch):
+        monkeypatch.setattr(BatchResponses, "parse", lambda self, texts: ["A"])
+        frame = pl.DataFrame({"text": ["a", "b"]})
+        with pytest.raises(ValueError, match=r"per non-null input \(2\)"):
+            frame.select(pl.col("text").ai.responses("echo", show_progress=False))
+        monkeypatch.setattr(BatchEmbeddings, "create", lambda self, texts: [])
+        with pytest.raises(ValueError, match=r"per non-null input \(2\)"):
+            frame.select(pl.col("text").ai.embeddings(show_progress=False))
+
+    @pytest.mark.parametrize(
+        "make_expr,expected_error,match",
+        [
+            (lambda: pl.col("text").ai.responses(1), TypeError, "instructions"),
+            (lambda: pl.col("text").ai.responses("echo", batch_size="1"), TypeError, "batch_size"),
+            (lambda: pl.col("text").ai.responses("echo", show_progress=1), TypeError, "show_progress"),
+            (
+                lambda: pl.col("text").ai.responses("echo", max_validation_retries=-1),
+                ValueError,
+                "max_validation_retries",
+            ),
+            (lambda: pl.col("text").ai.responses("echo", response_format=int), TypeError, "response format"),
+            (lambda: pl.col("text").ai.responses("echo", retry_policy="retry"), TypeError, "retry_policy"),
+            (lambda: pl.col("text").ai.responses("echo", multimodal=True), TypeError, "multimodal"),
+            (
+                lambda: pl.col("text").ai.responses("echo", extra_body={"input": "override"}),
+                ValueError,
+                "protected request field",
+            ),
+            (lambda: pl.col("text").ai.responses("echo", column="other"), TypeError, "column or output"),
+            (lambda: pl.col("text").ai.responses("echo", output="out"), TypeError, "column or output"),
+            (lambda: pl.col("text").ai.task("not a task"), TypeError, "PreparedTask"),
+            (lambda: pl.col("text").ai.embeddings(batch_size=1.5), TypeError, "batch_size"),
+            (lambda: pl.col("text").ai.embeddings(limits="bad"), TypeError, "limits"),
+            (
+                lambda: pl.col("text").ai.embeddings(extra_body={"model": "override"}),
+                ValueError,
+                "protected request field",
+            ),
+        ],
+    )
+    def test_expr_preflight_rejects_bad_arguments_before_evaluation(self, sdk, make_expr, expected_error, match):
+        with pytest.raises(expected_error, match=match):
+            make_expr()
+        sdk.responses.parse.assert_not_called()
+        sdk.embeddings.create.assert_not_called()
+
+    @pytest.mark.parametrize("operation", ["responses", "task", "embeddings"])
+    def test_expr_rejects_bad_input_dtype(self, sdk, operation):
+        frame = pl.DataFrame({"numbers": [1, 2, 3]})
+        method = {
+            "responses": lambda: pl.col("numbers").ai.responses("echo", show_progress=False),
+            "task": lambda: pl.col("numbers").ai.task(PreparedTask("echo", str), show_progress=False),
+            "embeddings": lambda: pl.col("numbers").ai.embeddings(show_progress=False),
+        }[operation]
+        with pytest.raises(TypeError, match="String or Null dtype"):
+            frame.select(method())
+        sdk.responses.parse.assert_not_called()
+        sdk.embeddings.create.assert_not_called()
+
+
+@pytest.mark.parametrize("strict", [False, True], ids=["warn", "error"])
+def test_expr_namespace_conflict_keeps_frame_namespaces(strict):
+    observed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            textwrap.dedent("""\
+                import json
+                import sys
+                import warnings
+                import polars as pl
+                import openaivec
+
+                class Other:
+                    def __init__(self, obj):
+                        pass
+
+                pl.api.register_expr_namespace("ai")(Other)
+                warning = None
+                with warnings.catch_warnings(record=True) as captured:
+                    warnings.simplefilter("error" if sys.argv[1] == "strict" else "always", RuntimeWarning)
+                    try:
+                        from openaivec import polars_ext
+                    except RuntimeWarning as exc:
+                        assert ".ai on Expr" in str(exc)
+                        warning = "warningAsError"
+                    if captured:
+                        (event,) = captured
+                        assert event.category is RuntimeWarning and ".ai on Expr" in str(event.message)
+                        warning = "namespaceTaken"
+                print(json.dumps({
+                    "expr": pl.Expr.ai is Other,
+                    "ai": [hasattr(owner, "ai") for owner in (pl.DataFrame, pl.LazyFrame, pl.Series)],
+                    "aio": [hasattr(owner, "aio") for owner in (pl.DataFrame, pl.LazyFrame, pl.Series)],
+                    "warning": warning,
+                }))
+                """),
+            "strict" if strict else "normal",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    result = json.loads(observed.stdout)
+    assert result["expr"] is True
+    assert result["ai"] == [True, True, True]
+    assert result["aio"] == ([False, False, False] if strict else [True, True, True])
+    assert result["warning"] == ("warningAsError" if strict else "namespaceTaken")
