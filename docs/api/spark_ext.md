@@ -84,6 +84,13 @@ follow the same rule. A domain with no non-null choice, mixed types
 integer is rejected at registration with the field path. For example,
 `Row.details[].codes[]` identifies an annotation inside two arrays.
 
+`Enum` subclasses follow the same value-based rule, including `StrEnum`,
+`IntEnum`, indirect subclasses, and plain `Enum` classes whose non-null member
+values share one type among `str`, `int`, `float`, and `bool`. Those map to
+`StringType`, `LongType`, `DoubleType`, and `BooleanType`, respectively. Empty,
+null-only, mixed-type, unsupported-value, and out-of-range integer enums are
+rejected at registration with the field path.
+
 **Schema migration:** Structured numeric fields were previously Spark `INT`
 (`IntegerType`) and `FLOAT` (`FloatType`). Update downstream schemas or tables
 to `BIGINT` (`LongType`) and `DOUBLE` (`DoubleType`), including nested and array
