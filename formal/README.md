@@ -47,7 +47,8 @@ used by the real async SDK. Either entry order is allowed within the first
 saturated wave; later sends, reversed completion, row order, failure, and
 cancellation are compared without reordering. The namespace model and fresh
 Python imports cover all six slots on `DataFrame`, `LazyFrame`, and `Series`,
-including raising the `.aio` warning as an error. Focused Python tests also check
+including raising the `.aio` warning as an error. The synchronous `Expr.ai`
+extension is tested separately because it is outside the six-slot model. Focused Python tests also check
 Series parity, concrete dtype conversion, worker-thread preparation, and repeated
 cancellation during drain. Run the same Polars tests on Python 3.11 with
 `--with 'polars==1.32.3'` to check the floor.

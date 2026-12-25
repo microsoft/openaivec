@@ -1,4 +1,4 @@
-"""Register ``.ai`` and ``.aio`` operations on Polars DataFrame, LazyFrame, and Series."""
+"""Register ``.ai`` and ``.aio`` operations on Polars DataFrame, LazyFrame, Series, and Expr."""
 
 from asyncio import to_thread
 from collections.abc import Awaitable, Callable
@@ -1132,11 +1132,196 @@ class _SeriesAIO(_AsyncSeriesOperations):
         )
 
 
+@dataclass(frozen=True)
+class _ExprAI:
+    """Run synchronous inference inside a Polars expression via ``expr.ai``.
+
+    Import ``openaivec.polars_ext`` to register the namespace. Each method
+    returns a ``pl.Expr`` built with ``map_batches`` that applies the same
+    ``Series.ai`` conversion to each ``pl.Series`` passed by Polars, preserving
+    row order, null positions, and output dtype. The output name follows the
+    input expression; use ``alias`` to rename it.
+
+    Polars may evaluate an expression in multiple chunks, for example during
+    streaming or chunked lazy execution, so ``map_batches`` can be called more
+    than once. Batching, caching, and deduplication are scoped to each call,
+    not shared across chunks. For a single operation-owned cache over the
+    entire materialized input and a plan without an inference UDF, use
+    ``DataFrame.ai`` or ``LazyFrame.ai.collect_*``. There is no ``.aio``
+    namespace on ``pl.Expr``.
+    """
+
+    _expr: pl.Expr
+
+    def _validate_options(
+        self,
+        batch_size: int | None,
+        show_progress: bool,
+        retry_policy: RetryPolicy | None,
+        api_kwargs: dict[str, Any],
+        *,
+        responses: bool,
+    ) -> dict[str, Any]:
+        if "column" in api_kwargs or "output" in api_kwargs:
+            raise TypeError("Polars Expr methods do not accept column or output arguments; use alias() to rename")
+        return _validate_options(
+            _SERIES_INPUT_COLUMN,
+            _SERIES_OUTPUT_COLUMN,
+            batch_size,
+            show_progress,
+            retry_policy,
+            api_kwargs,
+            responses=responses,
+        )
+
+    def responses(
+        self,
+        instructions: str,
+        *,
+        response_format: type[str] | type[BaseModel] = str,
+        batch_size: int | None = None,
+        show_progress: bool = True,
+        max_validation_retries: int = 3,
+        retry_policy: RetryPolicy | None = None,
+        **api_kwargs: Any,
+    ) -> pl.Expr:
+        """Return text or structured responses from a string expression.
+
+        Null inputs and ``None`` results from the Responses core produce null
+        outputs. Zero rows or all-``null`` inputs still produce a typed output
+        without resolving a client. Local arguments are checked when the
+        expression is built; inference runs when Polars evaluates it.
+
+        Args:
+            instructions (str): System instructions for the Responses API.
+            response_format (type[str] | type[BaseModel]): Text or a supported Pydantic response model.
+            batch_size (int | None): Cache batch size per evaluated chunk. None auto-tunes;
+                a positive integer fixes the size and a nonpositive integer selects all remaining inputs.
+            show_progress (bool): Show progress in notebook environments.
+            max_validation_retries (int): Additional validation corrections; 0 disables them.
+            retry_policy (RetryPolicy | None): Transport retry policy; None preserves SDK retries.
+            **api_kwargs (Any): Additional Responses SDK options, subject to the core's protected fields.
+
+        Returns:
+            pl.Expr: An expression yielding String for ``str`` or Struct for a response model,
+                in the original row order and with the input expression's name unless aliased.
+
+        Raises:
+            TypeError: If argument types, the evaluated dtype, or the response format are unsupported.
+            ValueError: If the validation retry count is negative or an API option is protected.
+        """
+        options = self._validate_options(batch_size, show_progress, retry_policy, api_kwargs, responses=True)
+        dtype = _validate_response_args(instructions, response_format, max_validation_retries)
+
+        def infer(series: pl.Series) -> pl.Series:
+            return _SyncSeriesOperations(series)._responses(
+                instructions,
+                output=None,
+                response_format=response_format,
+                batch_size=batch_size,
+                show_progress=show_progress,
+                max_validation_retries=max_validation_retries,
+                retry_policy=retry_policy,
+                api_kwargs=options,
+            )
+
+        return self._expr.map_batches(infer, return_dtype=dtype)
+
+    def task(
+        self,
+        task: PreparedTask[_Response],
+        *,
+        batch_size: int | None = None,
+        show_progress: bool = True,
+        max_validation_retries: int = 3,
+        retry_policy: RetryPolicy | None = None,
+        **api_kwargs: Any,
+    ) -> pl.Expr:
+        """Return responses using a prepared task's instructions and format.
+
+        Null inputs and ``None`` results from the Responses core produce null
+        outputs. No inference client is resolved for zero rows or all-``null``
+        inputs.
+
+        Args:
+            task (PreparedTask): Instructions and response format for this operation.
+            batch_size (int | None): Cache batch size per evaluated chunk. None auto-tunes;
+                a positive integer fixes the size and a nonpositive integer selects all remaining inputs.
+            show_progress (bool): Show progress in notebook environments.
+            max_validation_retries (int): Additional validation corrections; 0 disables them.
+            retry_policy (RetryPolicy | None): Transport retry policy; None preserves SDK retries.
+            **api_kwargs (Any): Additional Responses SDK options, subject to the core's protected fields.
+
+        Returns:
+            pl.Expr: An expression yielding String or Struct dtype determined by the task's
+                response format, in the original row order.
+
+        Raises:
+            TypeError: If argument types, the evaluated dtype, or the task's response format are unsupported.
+            ValueError: If the validation retry count is negative or an API option is protected.
+        """
+        instructions, response_format = _task_args(task)
+        return self.responses(
+            instructions,
+            response_format=response_format,
+            batch_size=batch_size,
+            show_progress=show_progress,
+            max_validation_retries=max_validation_retries,
+            retry_policy=retry_policy,
+            **api_kwargs,
+        )
+
+    def embeddings(
+        self,
+        *,
+        batch_size: int | None = None,
+        show_progress: bool = True,
+        limits: EmbeddingLimits | None = None,
+        retry_policy: RetryPolicy | None = None,
+        **api_kwargs: Any,
+    ) -> pl.Expr:
+        """Return float32 embeddings from a string expression.
+
+        Null inputs produce null outputs. Zero rows or all-``null`` inputs
+        still produce a typed output without resolving a client. The embedding
+        core rejects empty strings instead of treating them as nulls.
+
+        Args:
+            batch_size (int | None): Cache batch size per evaluated chunk. None auto-tunes;
+                a positive integer fixes the size and a nonpositive integer selects all remaining inputs.
+            show_progress (bool): Show progress in notebook environments.
+            limits (EmbeddingLimits | None): Provider item and token limits; None uses core defaults.
+            retry_policy (RetryPolicy | None): Transport retry policy; None preserves SDK retries.
+            **api_kwargs (Any): Additional Embeddings SDK options, such as ``dimensions``.
+
+        Returns:
+            pl.Expr: An expression yielding List(Float32) dtype regardless of embedding dimension.
+
+        Raises:
+            TypeError: If argument types or the evaluated dtype are unsupported.
+            ValueError: If an API option is protected, or an input is empty or exceeds its effective token limit.
+        """
+        options = self._validate_options(batch_size, show_progress, retry_policy, api_kwargs, responses=False)
+        _embedding_limits(limits)
+
+        def infer(series: pl.Series) -> pl.Series:
+            return _SyncSeriesOperations(series)._embeddings(
+                output=None,
+                batch_size=batch_size,
+                show_progress=show_progress,
+                limits=limits,
+                retry_policy=retry_policy,
+                api_kwargs=options,
+            )
+
+        return self._expr.map_batches(infer, return_dtype=pl.List(pl.Float32))
+
+
 _missing = object()
 
 
-def _namespace_in_use(name: str) -> str | None:
-    for owner_type in (pl.DataFrame, pl.LazyFrame, pl.Series):
+def _namespace_in_use(name: str, owners: tuple[type, ...] = (pl.DataFrame, pl.LazyFrame, pl.Series)) -> str | None:
+    for owner_type in owners:
         if getattr_static(owner_type, name, _missing) is not _missing:
             return f"Polars {owner_type.__name__}.{name}"
     return None
@@ -1156,6 +1341,15 @@ if _aio_conflict:
 pl.api.register_dataframe_namespace("ai")(_DataFrameAI)
 pl.api.register_lazyframe_namespace("ai")(_LazyFrameAI)
 pl.api.register_series_namespace("ai")(_SeriesAI)
+if _expr_conflict := _namespace_in_use("ai", (pl.Expr,)):
+    warn(
+        f"Cannot register openaivec .ai on Expr: {_expr_conflict} is already in use; "
+        "registering only DataFrame, LazyFrame, and Series .ai",
+        RuntimeWarning,
+        stacklevel=2,
+    )
+else:
+    pl.api.register_expr_namespace("ai")(_ExprAI)
 if _aio_conflict is None:
     pl.api.register_dataframe_namespace("aio")(_DataFrameAIO)
     pl.api.register_lazyframe_namespace("aio")(_LazyFrameAIO)
