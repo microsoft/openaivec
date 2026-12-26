@@ -1,7 +1,7 @@
 """Validation and Arrow columns must survive PySpark's UDF transport."""
 
 from collections.abc import Iterator
-from enum import Enum, IntEnum, StrEnum
+from enum import Enum, IntEnum, IntFlag, StrEnum
 from io import BytesIO
 from json import dumps
 from re import escape
@@ -509,6 +509,21 @@ def test_enum_types_survive_arrow_round_trip(enum_responses, safecheck):
     assert rows == expected
 
 
+@pytest.mark.parametrize("safecheck", [False, True])
+def test_zero_only_int_flag_survives_arrow_round_trip(safecheck):
+    class ZeroOnly(IntFlag):
+        NONE = 0
+
+    class Row(BaseModel):
+        flag: ZeroOnly
+
+    predictions = [Row(flag=ZeroOnly.NONE), None]
+    schema = spark_ext._pydantic_to_spark_schema(Row)
+    frame = spark_ext._structured_response_frame(predictions, schema, pd.RangeIndex(len(predictions)))
+    assert schema.simpleString() == "struct<flag:bigint>"
+    assert _arrow_round_trip(frame, schema, safecheck) == [{"flag": 0}, {"flag": None}]
+
+
 def test_local_str_enum_worker_transport(monkeypatch):
     class LocalStatus(StrEnum):
         PASS = "pass"
@@ -541,6 +556,7 @@ def test_local_spark_enum_round_trip(spark_session, enum_responses):
         ("bytes", "Unsupported Enum type"),
         ("too_large_int", "signed 64-bit"),
         ("too_small_int", "signed 64-bit"),
+        ("oversized_int_flag", "signed 64-bit"),
         ("bare_enum", "Unsupported Enum type"),
     ],
 )
@@ -553,6 +569,7 @@ def test_nested_enum_rejected_at_registration(case, reason):
         "bytes": Enum("BytesEnum", {"RAW": b"bytes"}),
         "too_large_int": IntEnum("TooLargeIntEnum", {"OVER": 2**63}),
         "too_small_int": Enum("TooSmallIntEnum", {"UNDER": -(2**63) - 1}),
+        "oversized_int_flag": IntFlag("Permissions", {"READ": 1, "ALL": (1 << 64) - 1}),
         "bare_enum": Enum,
     }
     detail = create_model("Detail", values=(list[cases[case]] | None, ...))

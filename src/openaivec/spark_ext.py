@@ -563,7 +563,7 @@ def _python_type_to_spark(python_type, path: str | None = None) -> DataType:
 
     # Map Enum subclasses from their non-null member value type.
     elif isinstance(python_type, type) and issubclass(python_type, Enum):
-        values = [member.value for member in python_type if member.value is not None]
+        values = [member.value for member in python_type.__members__.values() if member.value is not None]
         kinds = {type(value) for value in values}
         if len(kinds) != 1 or not kinds <= {bool, int, float, str}:
             raise ValueError(f"{location}Unsupported Enum type: need one non-null kind (int, float, bool, or str)")
