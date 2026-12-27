@@ -56,13 +56,18 @@ when building the UDF. The inference sample is drawn without replacement from
 the examples and must contain text values. An explicit format skips inference.
 
 Spark transports the Pydantic class with the UDF to keep validation constraints,
-custom validators and aliases. Install the same application modules and versions
-on the driver and workers. A local model must have resolved types. OpenAIVec
-omits Pydantic's saved namespace of local variables when copying the class.
-Validators still carry their actual dependencies. Keep clients and secrets
-out of closures. Classes that Spark cannot serialize and excluded fields are rejected during registration. The worker checks the model schema
-before sending requests. Arrow columns use the Python field names, for example
-`is_` for the translation alias `is`.
+custom validators and aliases. OpenAIVec copies the response model with a custom
+pickler and sends those bytes with the UDF. Workers load that pickled copy on
+each invocation. Install the same application modules and versions on the driver
+and workers. A local model must have resolved types.
+OpenAIVec omits Pydantic's saved namespace of local variables when copying the
+class. Local and `__main__` enums keep aliases and non-canonical `Flag` /
+`IntFlag` members such as `NONE = 0` or `ALL = READ | WRITE`. Validators still
+carry their actual dependencies. Keep clients and secrets out of closures.
+Classes that Spark cannot serialize and excluded fields are rejected during
+registration. The worker checks the model schema before sending requests. Arrow
+columns use the Python field names, for example `is_` for the translation alias
+`is`.
 
 Text responses use `StringType`, and an absent parsed text response becomes
 SQL `NULL`. Structured responses use a `StructType` whose fields appear in
@@ -83,6 +88,15 @@ follow the same rule. A domain with no non-null choice, mixed types
 (including `bool` mixed with `int`), unsupported types, or an out-of-range
 integer is rejected at registration with the field path. For example,
 `Row.details[].codes[]` identifies an annotation inside two arrays.
+
+`Enum` subclasses follow the same value-based rule, including `StrEnum`,
+`IntEnum`, indirect subclasses, and plain `Enum` classes whose non-null member
+values share one type among `str`, `int`, `float`, and `bool`. Those map to
+`StringType`, `LongType`, `DoubleType`, and `BooleanType`, respectively. Empty,
+null-only, mixed-type, unsupported-value, non-finite float, and out-of-range
+integer enums are rejected at registration with the field path. Local and
+notebook enums with aliases or non-canonical `Flag` / `IntFlag` members travel
+with the UDF the same way as other local response models.
 
 **Schema migration:** Structured numeric fields were previously Spark `INT`
 (`IntegerType`) and `FLOAT` (`FloatType`). Update downstream schemas or tables

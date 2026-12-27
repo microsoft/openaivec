@@ -1,6 +1,7 @@
 """Validation and Arrow columns must survive PySpark's UDF transport."""
 
 from collections.abc import Iterator
+from enum import Enum, Flag, IntEnum, IntFlag, StrEnum
 from io import BytesIO
 from json import dumps
 from re import escape
@@ -397,3 +398,279 @@ def test_spark_literals_against_lean(contract_cases):
                 case["id"],
                 safecheck,
             )
+
+
+@pytest.fixture
+def enum_responses():
+    class StringStatus(StrEnum):
+        OPEN = "open"
+        CLOSED = "closed"
+
+    class IntPriority(IntEnum):
+        LOW = -(2**63)
+        HIGH = 2**63 - 1
+
+    class ClassicStrEnum(str, Enum):
+        OK = "ok"
+        NO = "no"
+
+    class BaseStatus(str, Enum):
+        pass
+
+    class DerivedStatus(BaseStatus):
+        READY = "ready"
+
+    class PlainIntEnum(Enum):
+        ZERO = 0
+        ONE = 1
+
+    class PlainFloatEnum(Enum):
+        HALF = 0.5
+        FULL = 1.0
+
+    class PlainBoolEnum(Enum):
+        NO = False
+        YES = True
+
+    class NullableIntEnum(Enum):
+        NONE = None
+        OK = 200
+
+    class PlainStrEnum(Enum):
+        ALPHA = "alpha"
+
+    class Detail(BaseModel):
+        priorities: list[IntPriority | None]
+        weight: PlainFloatEnum | None
+        flag: PlainBoolEnum | None
+        code: NullableIntEnum
+
+    class Row(BaseModel):
+        status: StringStatus | None
+        classic: ClassicStrEnum
+        derived: DerivedStatus
+        plain_str: PlainStrEnum
+        plain_int: PlainIntEnum
+        detail: Detail | None
+
+    predictions = [
+        Row(
+            status=StringStatus.OPEN,
+            classic=ClassicStrEnum.OK,
+            derived=DerivedStatus.READY,
+            plain_str=PlainStrEnum.ALPHA,
+            plain_int=PlainIntEnum.ONE,
+            detail=Detail(
+                priorities=[IntPriority.LOW, None, IntPriority.HIGH],
+                weight=PlainFloatEnum.HALF,
+                flag=PlainBoolEnum.YES,
+                code=NullableIntEnum.OK,
+            ),
+        ),
+        Row(
+            status=None,
+            classic=ClassicStrEnum.NO,
+            derived=DerivedStatus.READY,
+            plain_str=PlainStrEnum.ALPHA,
+            plain_int=PlainIntEnum.ZERO,
+            detail=Detail(
+                priorities=[],
+                weight=None,
+                flag=PlainBoolEnum.NO,
+                code=NullableIntEnum.NONE,
+            ),
+        ),
+        Row(
+            status=StringStatus.CLOSED,
+            classic=ClassicStrEnum.OK,
+            derived=DerivedStatus.READY,
+            plain_str=PlainStrEnum.ALPHA,
+            plain_int=PlainIntEnum.ONE,
+            detail=None,
+        ),
+        None,
+    ]
+    expected = [
+        row.model_dump(mode="json") if row is not None else dict.fromkeys(Row.model_fields) for row in predictions
+    ]
+    return Row, predictions, expected
+
+
+@pytest.mark.parametrize("safecheck", [False, True])
+def test_enum_types_survive_arrow_round_trip(enum_responses, safecheck):
+    model, predictions, expected = enum_responses
+    schema = spark_ext.responses_udf("extract", response_format=model, model_name="test").returnType
+    frame = spark_ext._structured_response_frame(predictions, schema, pd.RangeIndex(len(predictions)))
+    rows = _arrow_round_trip(frame, schema, safecheck)
+    assert schema.simpleString() == (
+        "struct<status:string,classic:string,derived:string,plain_str:string,plain_int:bigint,"
+        "detail:struct<priorities:array<bigint>,weight:double,flag:boolean,code:bigint>>"
+    )
+    assert rows == expected
+
+
+@pytest.mark.parametrize("safecheck", [False, True])
+def test_zero_only_int_flag_survives_arrow_round_trip(safecheck):
+    class ZeroOnly(IntFlag):
+        NONE = 0
+
+    class Row(BaseModel):
+        flag: ZeroOnly
+
+    predictions = [Row(flag=ZeroOnly.NONE), None]
+    schema = spark_ext.responses_udf("extract", response_format=Row, model_name="test").returnType
+    frame = spark_ext._structured_response_frame(predictions, schema, pd.RangeIndex(len(predictions)))
+    assert schema.simpleString() == "struct<flag:bigint>"
+    assert _arrow_round_trip(frame, schema, safecheck) == [{"flag": 0}, {"flag": None}]
+
+
+def _local_noncanonical_enum_row(kind):
+    match kind:
+        case "str_alias":
+
+            class Status(StrEnum):
+                OPEN = "open"
+                ACTIVE = "open"
+
+            class Row(BaseModel):
+                value: Status
+
+            return Row, {"value": "open"}, {"value": "open"}
+        case "int_alias":
+
+            class Code(IntEnum):
+                ONE = 1
+                UNO = 1
+
+            class Row(BaseModel):
+                value: Code
+
+            return Row, {"value": 1}, {"value": 1}
+        case "zero_flag":
+
+            class ZeroOnly(IntFlag):
+                NONE = 0
+
+            class Row(BaseModel):
+                value: ZeroOnly
+
+            return Row, {"value": 0}, {"value": 0}
+        case "composite_flag":
+
+            class Permissions(IntFlag):
+                READ = 1
+                WRITE = 2
+                ALL = READ | WRITE
+
+            class Row(BaseModel):
+                value: Permissions
+
+            return Row, {"value": 3}, {"value": 3}
+        case "negative_flag":
+
+            class Mask(IntFlag):
+                ALL = -1
+                READ = 1
+
+            class Row(BaseModel):
+                value: Mask
+
+            return Row, {"value": -1}, {"value": -1}
+        case "plain_flag_none":
+
+            class Access(Flag):
+                NONE = 0
+                READ = 1
+
+            class Row(BaseModel):
+                value: Access
+
+            return Row, {"value": 0}, {"value": 0}
+        case _:
+            raise AssertionError(kind)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["str_alias", "int_alias", "zero_flag", "composite_flag", "negative_flag", "plain_flag_none"],
+)
+def test_local_noncanonical_enum_worker_transport(monkeypatch, kind):
+    model, body, expected = _local_noncanonical_enum_row(kind)
+    worker_model = spark_ext._worker_model(model)
+    assert worker_model.model_json_schema() == model.model_json_schema()
+    output = _run_worker(monkeypatch, PreparedTask("extract", model), body)
+    assert output.to_dict("records") == [expected]
+
+
+def test_local_str_enum_worker_transport(monkeypatch):
+    class LocalStatus(StrEnum):
+        PASS = "pass"
+
+    class Row(BaseModel):
+        status: LocalStatus
+
+    output = _run_worker(monkeypatch, PreparedTask("extract", Row), {"status": "pass"})
+    assert output.to_dict("records") == [{"status": "pass"}]
+
+
+@pytest.mark.spark
+def test_local_spark_enum_round_trip(spark_session, enum_responses):
+    model, predictions, expected = enum_responses
+    run, schema = _stub_structured_udf(model)
+    probe = spark_ext.pandas_udf(returnType=schema)(run)
+    inputs = [(row.model_dump_json() if row is not None else "",) for row in predictions]
+    frame = spark_session.createDataFrame(inputs, ["value"]).coalesce(1)
+    rows = frame.select(probe("value").alias("out")).collect()
+    assert [row.out.asDict(recursive=True) for row in rows] == expected
+
+
+@pytest.mark.spark
+@pytest.mark.parametrize(
+    "kind",
+    ["str_alias", "int_alias", "zero_flag", "composite_flag", "negative_flag", "plain_flag_none"],
+)
+def test_local_spark_noncanonical_enum_round_trip(spark_session, kind):
+    model, body, expected = _local_noncanonical_enum_row(kind)
+    run, schema = _stub_structured_udf(model)
+    probe = spark_ext.pandas_udf(returnType=schema)(run)
+    frame = spark_session.createDataFrame([(dumps(body),), ("",)], ["value"]).coalesce(1)
+    rows = frame.select(probe("value").alias("out")).collect()
+    assert [row.out.asDict(recursive=True) for row in rows] == [expected, {"value": None}]
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("empty", "Unsupported Enum type"),
+        ("null_only", "Unsupported Enum type"),
+        ("mixed", "Unsupported Enum type"),
+        ("bool_and_int", "Unsupported Enum type"),
+        ("bytes", "Unsupported Enum type"),
+        ("too_large_int", "signed 64-bit"),
+        ("too_small_int", "signed 64-bit"),
+        ("oversized_int_flag", "signed 64-bit"),
+        ("inf_float", "finite"),
+        ("neg_inf_float", "finite"),
+        ("nan_float", "finite"),
+        ("bare_enum", "Unsupported Enum type"),
+    ],
+)
+def test_nested_enum_rejected_at_registration(case, reason):
+    cases = {
+        "empty": Enum("EmptyEnum", {}),
+        "null_only": Enum("NullOnlyEnum", {"NONE": None}),
+        "mixed": Enum("MixedEnum", {"COUNT": 1, "LABEL": "one"}),
+        "bool_and_int": Enum("BoolAndIntEnum", {"FALSE": False, "ONE": 1}),
+        "bytes": Enum("BytesEnum", {"RAW": b"bytes"}),
+        "too_large_int": IntEnum("TooLargeIntEnum", {"OVER": 2**63}),
+        "too_small_int": Enum("TooSmallIntEnum", {"UNDER": -(2**63) - 1}),
+        "oversized_int_flag": IntFlag("Permissions", {"READ": 1, "ALL": (1 << 64) - 1}),
+        "inf_float": Enum("InfFloatEnum", {"OK": 1.5, "INF": float("inf")}),
+        "neg_inf_float": Enum("NegInfFloatEnum", {"OK": 1.5, "NEG_INF": float("-inf")}),
+        "nan_float": Enum("NanFloatEnum", {"OK": 1.5, "NAN": float("nan")}),
+        "bare_enum": Enum,
+    }
+    detail = create_model("Detail", values=(list[cases[case]] | None, ...))
+    row = create_model("Row", details=(list[detail], ...))
+    with pytest.raises(ValueError, match=rf"Row\.details\[\]\.values\[\].*{reason}"):
+        spark_ext.responses_udf("extract", response_format=row, model_name="test")
