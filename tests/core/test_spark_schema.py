@@ -1,12 +1,13 @@
 """Validation and Arrow columns must survive PySpark's UDF transport."""
 
+import sys
 from collections.abc import Iterator
 from enum import Enum, IntEnum, IntFlag, StrEnum
 from io import BytesIO
 from json import dumps
 from re import escape
 from threading import Lock
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Literal
 from unittest.mock import patch
 
@@ -524,6 +525,22 @@ def test_zero_only_int_flag_survives_arrow_round_trip(safecheck):
     assert _arrow_round_trip(frame, schema, safecheck) == [{"flag": 0}, {"flag": None}]
 
 
+def test_module_level_int_flag_worker_model_transport(monkeypatch):
+    module_name = "_openaivec_test_zero_int_flag"
+    module = ModuleType(module_name)
+    zero_only = IntFlag("ZeroOnly", {"NONE": 0})
+    zero_only.__module__ = module_name
+    setattr(module, "ZeroOnly", zero_only)
+    monkeypatch.setitem(sys.modules, module_name, module)
+
+    class Row(BaseModel):
+        flag: zero_only
+
+    worker_model = spark_ext._worker_model(Row)
+    assert worker_model.model_json_schema() == Row.model_json_schema()
+    assert spark_ext._pydantic_to_spark_schema(worker_model).simpleString() == "struct<flag:bigint>"
+
+
 def test_local_str_enum_worker_transport(monkeypatch):
     class LocalStatus(StrEnum):
         PASS = "pass"
@@ -557,6 +574,9 @@ def test_local_spark_enum_round_trip(spark_session, enum_responses):
         ("too_large_int", "signed 64-bit"),
         ("too_small_int", "signed 64-bit"),
         ("oversized_int_flag", "signed 64-bit"),
+        ("inf_float", "finite"),
+        ("neg_inf_float", "finite"),
+        ("nan_float", "finite"),
         ("bare_enum", "Unsupported Enum type"),
     ],
 )
@@ -570,6 +590,9 @@ def test_nested_enum_rejected_at_registration(case, reason):
         "too_large_int": IntEnum("TooLargeIntEnum", {"OVER": 2**63}),
         "too_small_int": Enum("TooSmallIntEnum", {"UNDER": -(2**63) - 1}),
         "oversized_int_flag": IntFlag("Permissions", {"READ": 1, "ALL": (1 << 64) - 1}),
+        "inf_float": Enum("InfFloatEnum", {"OK": 1.5, "INF": float("inf")}),
+        "neg_inf_float": Enum("NegInfFloatEnum", {"OK": 1.5, "NEG_INF": float("-inf")}),
+        "nan_float": Enum("NanFloatEnum", {"OK": 1.5, "NAN": float("nan")}),
         "bare_enum": Enum,
     }
     detail = create_model("Detail", values=(list[cases[case]] | None, ...))

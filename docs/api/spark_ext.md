@@ -88,8 +88,8 @@ integer is rejected at registration with the field path. For example,
 `IntEnum`, indirect subclasses, and plain `Enum` classes whose non-null member
 values share one type among `str`, `int`, `float`, and `bool`. Those map to
 `StringType`, `LongType`, `DoubleType`, and `BooleanType`, respectively. Empty,
-null-only, mixed-type, unsupported-value, and out-of-range integer enums are
-rejected at registration with the field path.
+null-only, mixed-type, unsupported-value, non-finite float, and out-of-range
+integer enums are rejected at registration with the field path.
 
 **Schema migration:** Structured numeric fields were previously Spark `INT`
 (`IntegerType`) and `FLOAT` (`FloatType`). Update downstream schemas or tables

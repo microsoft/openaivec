@@ -130,6 +130,7 @@ and multiple UDFs can send requests again; exactly-once API execution is not gua
 """
 
 import logging
+import math
 import os
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -570,6 +571,8 @@ def _python_type_to_spark(python_type, path: str | None = None) -> DataType:
         kind = kinds.pop()
         if kind is int and not all(_is_signed_long(value) for value in values):
             raise ValueError(f"{location}Enum values must fit a signed 64-bit integer")
+        if kind is float and not all(math.isfinite(value) for value in values):
+            raise ValueError(f"{location}Enum float values must be finite")
         return _python_type_to_spark(kind, path)
 
     # For nested Pydantic models (to be treated as Structs)
