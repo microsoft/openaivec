@@ -697,7 +697,8 @@ async def _observe_dispatch(case, monkeypatch, *, arrival_order=None):
     release = {key: asyncio.Event() for key in keys}
     finished = {key: asyncio.Event() for key in keys}
     admitted, sent, completed, caches = [], [], [], []
-    admitted_active, active, workers = set(), set(), set()
+    admitted_seen, active, workers = set(), set(), set()
+    admitted_active = 0
 
     def _parse_request(request):
         body = json.loads(request.content)
@@ -751,15 +752,19 @@ async def _observe_dispatch(case, monkeypatch, *, arrival_order=None):
     map_with_size_recovery = AsyncBatchCache._AsyncBatchCache__map_with_size_recovery
 
     async def track_admit(cache, items, map_func, splits=0):
+        nonlocal admitted_active
+        batch = tuple(items)
         if splits == 0:
-            admitted.append(list(items))
-            admitted_active.update(items)
-            assert len(admitted_active) <= limit
+            assert batch not in admitted_seen
+            admitted_seen.add(batch)
+            admitted.append(list(batch))
+            admitted_active += 1
+            assert admitted_active <= limit
         try:
             return await map_with_size_recovery(cache, items, map_func, splits)
         finally:
             if splits == 0:
-                admitted_active.difference_update(items)
+                admitted_active -= 1
 
     aclose = AsyncBatchCache.aclose
 
@@ -893,6 +898,81 @@ async def test_async_dispatch_against_lean(contract_cases, sdk, monkeypatch):
             assert actual["completed"] == expected["completed"], case["id"]
             assert actual["active"] == expected["active"], case["id"]
             assert actual["result"] == expected["result"], case["id"]
+
+
+@pytest.mark.parametrize("arrival_order", [["b", "a"], ["a", "b"]], ids=["arrival-ba", "arrival-ab"])
+async def test_async_lazy_collect_handles_reversed_arrival(async_sdk, arrival_order):
+    source = pl.DataFrame({"text": ["b", "filtered", None, "a", "b"], "keep": [True, False, True, True, True]}).lazy().filter(pl.col("keep")).select("text")
+    entered = {key: asyncio.Event() for key in arrival_order}
+    observed = []
+
+    async def ordered_echo(**kwargs):
+        (message,) = json.loads(kwargs["input"])["user_messages"]
+        key = message["body"]
+        index = arrival_order.index(key)
+        if index > 0:
+            await entered[arrival_order[index - 1]].wait()
+        observed.append([key])
+        entered[key].set()
+        return _echo(**kwargs)
+
+    async_sdk.responses.parse.side_effect = ordered_echo
+    async with asyncio.timeout(5):
+        result = await source.aio.collect_responses("text", "echo", output="out", batch_size=1, max_concurrency=2, show_progress=False)
+
+    assert observed == [[key] for key in arrival_order]
+    assert Counter(tuple(batch) for batch in _sent(async_sdk, "responses")) == Counter([("b",), ("a",)])
+    assert result.to_dict(as_series=False) == {"text": ["b", None, "a", "b"], "out": ["B", None, "A", "B"]}
+
+
+@pytest.mark.parametrize("arrival_order", [["b", "a"], ["a", "b"]], ids=["arrival-ba", "arrival-ab"])
+@pytest.mark.parametrize("operation,mode", [("embeddings", "success"), ("responses", "failure"), ("task", "cancel")])
+async def test_async_dispatch_gates_longer_queue_and_drains(sdk, monkeypatch, operation, mode, arrival_order):
+    inputs = ["b", None, "a", "b", "c", "a", "d", "e"]
+    actual = await _observe_dispatch(
+        {"operation": operation, "mode": mode, "deferred": True, "limit": 2, "inputs": inputs, "order": ["a", "c", "d", "e", "b"]},
+        monkeypatch,
+        arrival_order=arrival_order,
+    )
+    assert actual["admitted_blocked"] == [["b"], ["a"]]
+    assert Counter(tuple(batch) for batch in actual["transport_blocked"]) == Counter([("b",), ("a",)])
+    assert actual["transport_blocked"] == [[key] for key in arrival_order]
+    assert actual["active"] == 0
+    if mode != "success":
+        assert actual["admitted"] == [["b"], ["a"]]
+        assert actual["transport_sent"] == actual["transport_blocked"]
+        assert actual["completed"] == []
+        assert actual["result"] == {"error": "cancelled" if mode == "cancel" else "transport"}
+        return
+    assert actual["admitted"] == [["b"], ["a"], ["c"], ["d"], ["e"]]
+    assert actual["transport_sent"] == [*actual["transport_blocked"], ["c"], ["d"], ["e"]]
+    assert actual["completed"] == ["a", "c", "d", "e", "b"]
+    assert [row[-1] for row in actual["result"]["rows"]] == [[ord(x), 1] if x is not None else None for x in inputs]
+
+
+@pytest.mark.parametrize("arrival_order", [["b", "a"], ["a", "b"]], ids=["arrival-ba", "arrival-ab"])
+async def test_async_dispatch_with_eager_task_factory(sdk, monkeypatch, arrival_order):
+    eager_factory = getattr(asyncio, "eager_task_factory", None)
+    if eager_factory is None:
+        pytest.skip("asyncio.eager_task_factory requires Python 3.12+")
+    loop = asyncio.get_running_loop()
+    previous_factory = loop.get_task_factory()
+    loop.set_task_factory(eager_factory)
+    try:
+        actual = await _observe_dispatch(
+            {"operation": "responses", "mode": "success", "deferred": True, "limit": 2, "inputs": ["b", None, "a", "b", "c"], "order": ["a", "c", "b"]},
+            monkeypatch,
+            arrival_order=arrival_order,
+        )
+    finally:
+        loop.set_task_factory(previous_factory)
+    assert actual["admitted_blocked"] == [["b"], ["a"]]
+    assert actual["admitted"] == [["b"], ["a"], ["c"]]
+    assert actual["transport_blocked"] == [[key] for key in arrival_order]
+    assert actual["transport_sent"] == [*actual["transport_blocked"], ["c"]]
+    assert actual["completed"] == ["a", "c", "b"]
+    assert actual["active"] == 0
+    assert [row[-1] for row in actual["result"]["rows"]] == ["B", None, "A", "B", "C"]
 
 
 class _Sentiment(BaseModel):
