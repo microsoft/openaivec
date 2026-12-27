@@ -597,7 +597,25 @@ class _ModelPickler(cloudpickle.CloudPickler):
 
     def reducer_override(self, obj):
         reduction = super().reducer_override(obj)
-        if reduction is NotImplemented or not isinstance(obj, type) or not issubclass(obj, BaseModel):
+        if reduction is NotImplemented or not isinstance(obj, type):
+            return reduction
+        if issubclass(obj, Enum):
+            # cloudpickle rebuilds dynamic enums from ``iter(cls)``, which skips
+            # aliases and some Flag members, then setattr's those names from state.
+            match reduction:
+                case (
+                    factory,
+                    (bases, name, qualname, _, module, _, extra),
+                    (dict() as state, slots),
+                    *rest,
+                ) if getattr(factory, "__name__", None) == "_make_skeleton_enum":
+                    members = {member_name: member.value for member_name, member in obj.__members__.items()}
+                    detached = (bases, name, qualname, members, module, None, extra)
+                    state = {key: value for key, value in state.items() if key not in members}
+                    return (factory, detached, (state, slots), *rest)
+                case _:
+                    raise TypeError("Unsupported Spark dynamic class reducer")
+        if not issubclass(obj, BaseModel):
             return reduction
         # Spark cloudpickle sends these classes by value. Pydantic keeps the
         # defining frame for forward references, long after types are resolved.
@@ -615,15 +633,22 @@ class _ModelPickler(cloudpickle.CloudPickler):
                 raise TypeError("Unsupported Spark dynamic class reducer")
 
 
-def _worker_model(model: type[BaseModel]) -> type[BaseModel]:
-    """Preflight Spark transport and capture only the resolved model."""
+def _serialize_worker_model(model: type[BaseModel]) -> bytes:
+    """Pickle a resolved model for Spark workers and preflight the copy."""
     try:
         buffer = BytesIO()
         _ModelPickler(buffer).dump(model)
+        payload = buffer.getvalue()
         # Round-trip only our own in-memory copy, before constructing the UDF.
-        return cloudpickle.loads(buffer.getvalue())
+        cloudpickle.loads(payload)
+        return payload
     except (PicklingError, TypeError, AttributeError) as exc:
         raise TypeError("Spark cannot serialize the response model and its validators") from exc
+
+
+def _worker_model(model: type[BaseModel]) -> type[BaseModel]:
+    """Preflight Spark transport and capture only the resolved model."""
+    return cloudpickle.loads(_serialize_worker_model(model))
 
 
 def _pydantic_to_spark_schema(model: type[BaseModel], path: str | None = None) -> StructType:
@@ -786,10 +811,11 @@ def responses_udf(
         - Use Spark UI to optimize partition sizes relative to batch_size
         - **Structured output**: Spark must be able to serialize the Pydantic
           class and its validators. Install modules referenced by the class on
-          every worker at the same revision as the driver. Struct fields use
-          Python names, including when the API uses aliases. Integers must fit in
-          a signed 64-bit ``LongType`` and floats use ``DoubleType``, including
-          within nested structs and arrays.
+          every worker at the same revision as the driver. Local and ``__main__``
+          enums keep aliases and non-canonical ``Flag`` / ``IntFlag`` members.
+          Struct fields use Python names, including when the API uses aliases.
+          Integers must fit in a signed 64-bit ``LongType`` and floats use
+          ``DoubleType``, including within nested structs and arrays.
         - **Multimodal**: Local file paths are not accessible from executors.
           Use HTTP(S) URLs or pre-encoded data URIs when ``multimodal=True``.
     """
@@ -800,14 +826,15 @@ def responses_udf(
 
     if issubclass(response_format, BaseModel):
         spark_schema = _pydantic_to_spark_schema(response_format)
-        # Carry the class in Spark's native closure. Rebuilding it from JSON
-        # schema would discard Python validators, constraints and aliases.
+        # Send custom-pickled model bytes. Spark then pickles only those bytes
+        # with the UDF. Rebuilding from JSON schema would discard validators.
         driver_schema = response_format.model_json_schema()
-        response_model = _worker_model(response_format)
+        model_payload = _serialize_worker_model(response_format)
         columns = spark_schema.fieldNames()
 
         @_pandas_udf(spark_schema)
         def structure_udf(col: Iterator[pd.Series]) -> Iterator[pd.DataFrame]:
+            response_model = cloudpickle.loads(model_payload)
             if list(response_model.model_fields) != columns or response_model.model_json_schema() != driver_schema:
                 raise ValueError("Spark worker response model differs from the driver schema")
             partition_client = _PartitionClient.of(fabric_config)

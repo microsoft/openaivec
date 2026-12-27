@@ -1,13 +1,12 @@
 """Validation and Arrow columns must survive PySpark's UDF transport."""
 
-import sys
 from collections.abc import Iterator
-from enum import Enum, IntEnum, IntFlag, StrEnum
+from enum import Enum, Flag, IntEnum, IntFlag, StrEnum
 from io import BytesIO
 from json import dumps
 from re import escape
 from threading import Lock
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from typing import Literal
 from unittest.mock import patch
 
@@ -519,26 +518,88 @@ def test_zero_only_int_flag_survives_arrow_round_trip(safecheck):
         flag: ZeroOnly
 
     predictions = [Row(flag=ZeroOnly.NONE), None]
-    schema = spark_ext._pydantic_to_spark_schema(Row)
+    schema = spark_ext.responses_udf("extract", response_format=Row, model_name="test").returnType
     frame = spark_ext._structured_response_frame(predictions, schema, pd.RangeIndex(len(predictions)))
     assert schema.simpleString() == "struct<flag:bigint>"
     assert _arrow_round_trip(frame, schema, safecheck) == [{"flag": 0}, {"flag": None}]
 
 
-def test_module_level_int_flag_worker_model_transport(monkeypatch):
-    module_name = "_openaivec_test_zero_int_flag"
-    module = ModuleType(module_name)
-    zero_only = IntFlag("ZeroOnly", {"NONE": 0})
-    zero_only.__module__ = module_name
-    setattr(module, "ZeroOnly", zero_only)
-    monkeypatch.setitem(sys.modules, module_name, module)
+def _local_noncanonical_enum_row(kind):
+    match kind:
+        case "str_alias":
 
-    class Row(BaseModel):
-        flag: zero_only
+            class Status(StrEnum):
+                OPEN = "open"
+                ACTIVE = "open"
 
-    worker_model = spark_ext._worker_model(Row)
-    assert worker_model.model_json_schema() == Row.model_json_schema()
-    assert spark_ext._pydantic_to_spark_schema(worker_model).simpleString() == "struct<flag:bigint>"
+            class Row(BaseModel):
+                value: Status
+
+            return Row, {"value": "open"}, {"value": "open"}
+        case "int_alias":
+
+            class Code(IntEnum):
+                ONE = 1
+                UNO = 1
+
+            class Row(BaseModel):
+                value: Code
+
+            return Row, {"value": 1}, {"value": 1}
+        case "zero_flag":
+
+            class ZeroOnly(IntFlag):
+                NONE = 0
+
+            class Row(BaseModel):
+                value: ZeroOnly
+
+            return Row, {"value": 0}, {"value": 0}
+        case "composite_flag":
+
+            class Permissions(IntFlag):
+                READ = 1
+                WRITE = 2
+                ALL = READ | WRITE
+
+            class Row(BaseModel):
+                value: Permissions
+
+            return Row, {"value": 3}, {"value": 3}
+        case "negative_flag":
+
+            class Mask(IntFlag):
+                ALL = -1
+                READ = 1
+
+            class Row(BaseModel):
+                value: Mask
+
+            return Row, {"value": -1}, {"value": -1}
+        case "plain_flag_none":
+
+            class Access(Flag):
+                NONE = 0
+                READ = 1
+
+            class Row(BaseModel):
+                value: Access
+
+            return Row, {"value": 0}, {"value": 0}
+        case _:
+            raise AssertionError(kind)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["str_alias", "int_alias", "zero_flag", "composite_flag", "negative_flag", "plain_flag_none"],
+)
+def test_local_noncanonical_enum_worker_transport(monkeypatch, kind):
+    model, body, expected = _local_noncanonical_enum_row(kind)
+    worker_model = spark_ext._worker_model(model)
+    assert worker_model.model_json_schema() == model.model_json_schema()
+    output = _run_worker(monkeypatch, PreparedTask("extract", model), body)
+    assert output.to_dict("records") == [expected]
 
 
 def test_local_str_enum_worker_transport(monkeypatch):
@@ -561,6 +622,20 @@ def test_local_spark_enum_round_trip(spark_session, enum_responses):
     frame = spark_session.createDataFrame(inputs, ["value"]).coalesce(1)
     rows = frame.select(probe("value").alias("out")).collect()
     assert [row.out.asDict(recursive=True) for row in rows] == expected
+
+
+@pytest.mark.spark
+@pytest.mark.parametrize(
+    "kind",
+    ["str_alias", "int_alias", "zero_flag", "composite_flag", "negative_flag", "plain_flag_none"],
+)
+def test_local_spark_noncanonical_enum_round_trip(spark_session, kind):
+    model, body, expected = _local_noncanonical_enum_row(kind)
+    run, schema = _stub_structured_udf(model)
+    probe = spark_ext.pandas_udf(returnType=schema)(run)
+    frame = spark_session.createDataFrame([(dumps(body),), ("",)], ["value"]).coalesce(1)
+    rows = frame.select(probe("value").alias("out")).collect()
+    assert [row.out.asDict(recursive=True) for row in rows] == [expected, {"value": None}]
 
 
 @pytest.mark.parametrize(
