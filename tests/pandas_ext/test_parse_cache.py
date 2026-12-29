@@ -1,6 +1,7 @@
 import asyncio
 import json
 import threading
+from dataclasses import dataclass
 from threading import Event
 from types import SimpleNamespace
 
@@ -504,6 +505,55 @@ class _ValidatedItem(BaseModel):
 
 class _ExcludedItem(_ValidatedItem):
     required: str = Field(exclude=True)
+
+
+@pytest.mark.parametrize("slots", [False, True])
+def test_restore_parse_types_isolates_models_inside_dataclasses(slots):
+    from openaivec._schema.cache import _restore_parse_types
+
+    @dataclass(slots=slots)
+    class Payload:
+        detail: _ValidatedDetail
+        alias: _ValidatedDetail
+
+        def __post_init__(self):
+            self.detail.items.append("wrapped")
+
+    class Item(BaseModel):
+        payload: Payload
+
+    detail = _ValidatedDetail(note="n", items=["a"])
+    item = Item(payload=Payload(detail, detail))
+    first, second = _restore_parse_types(Item, [item, item])
+    for result in (first, second):
+        copied = result.payload.detail
+        assert copied is result.payload.alias
+        assert copied.note == "n!" and copied.items == ["a", "initialized", "wrapped"]
+        assert copied._links["items"] is copied.items
+        assert copied._links["guard"] is copied._guard
+    assert len({id(row.payload.detail._guard) for row in (first, second, item)}) == 3
+    first.payload.detail.items.append("changed")
+    assert second.payload.detail.items == detail.items == ["a", "initialized", "wrapped"]
+
+    with detail._guard, pytest.raises(TypeError, match="held private lock"):
+        _restore_parse_types(Item, [item])
+
+
+def test_copy_parse_value_traverses_both_dataclass_fields_and_list_items():
+    from openaivec._schema.cache import _copy_parse_value
+
+    @dataclass(slots=True)
+    class Payload(list[_LockedDetail]):
+        detail: _LockedDetail
+
+    class Item(BaseModel):
+        payload: Payload
+
+    item = Item.model_validate_json('{"payload":{"detail":{"note":"field","items":[]}}}')
+    item.payload.append(_LockedDetail(note="element", items=[]))
+    copied = _copy_parse_value(item)
+    assert copied.payload.detail._guard is not item.payload.detail._guard
+    assert copied.payload[0]._guard is not item.payload[0]._guard
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
