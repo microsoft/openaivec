@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import pickle
 from _thread import LockType
@@ -111,6 +112,10 @@ def _parse_models(value: object, seen: set[int]) -> Iterator[tuple[BaseModel, di
     if id(value) in seen:
         return
     seen.add(id(value))
+    # A dataclass can also be a container with models outside its declared fields.
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        for field in dataclasses.fields(value):
+            yield from _parse_models(getattr(value, field.name, None), seen)
     if isinstance(value, BaseModel):
         fields = {name: value.__dict__[name] for name in type(value).model_fields if name in value.__dict__}
         for item in fields.values():
