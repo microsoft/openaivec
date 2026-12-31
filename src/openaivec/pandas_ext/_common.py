@@ -99,6 +99,9 @@ def _embedding_series_to_matrix(series: pd.Series) -> NDArray[np.floating]:
         flat = chunk.flatten()
         if flat.null_count:
             raise TypeError("Vector coordinates cannot be null.")
+        # Arrow decimals otherwise become an object array in NumPy.
+        if pa.types.is_decimal(flat.type):
+            flat = flat.cast(pa.float64())
         matrix = flat.to_numpy(zero_copy_only=False).reshape(len(series), dim)
     else:
         rows = [np.asarray(row) for row in series]
