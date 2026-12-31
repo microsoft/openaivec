@@ -1,5 +1,6 @@
 """pandas Arrow embedding conversion and DuckDB interoperability tests."""
 
+from decimal import Decimal
 from math import sqrt
 
 import duckdb
@@ -92,6 +93,26 @@ def test_similarity_widens_before_multiplying_integers(left_arrow, right_arrow, 
     scores = pd.DataFrame({"a": left, "b": right}).ai.similarity("a", "b")
 
     assert scores.tolist() == pytest.approx([1.0])
+
+
+@pytest.mark.parametrize(
+    ("arrow_type", "scale"),
+    [
+        (pa.list_(pa.decimal128(10, 2), 2), Decimal("0.01")),
+        (pa.list_(pa.decimal256(60, 2)), Decimal("1e50")),
+        (pa.large_list(pa.decimal256(60, 50)), Decimal("1e-50")),
+    ],
+)
+def test_similarity_with_arrow_decimal_vectors(arrow_type, scale):
+    index = pd.Index([7, 7, 2], name="original")
+    vector = [3 * scale, 4 * scale]
+    rows = pa.array([[0, 0], vector, vector, [0, 0]], type=arrow_type).slice(1)
+    left = pd.Series(rows, index=index, dtype=pd.ArrowDtype(arrow_type))
+    frame = pd.DataFrame({"a": left, "b": [[1, 0], [-3, -4], [1, 0]]})
+
+    scores = frame.ai.similarity("a", "b")
+
+    pd.testing.assert_series_equal(scores, pd.Series([0.6, -1.0, np.nan], index=index, name="similarity"))
 
 
 @pytest.mark.parametrize("left_arrow", [False, True])
